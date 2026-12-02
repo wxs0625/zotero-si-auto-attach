@@ -1,0 +1,20 @@
+{
+  "manifest_version": 2,
+  "name": "SI Auto-Attach (支撑文献自动抓取)",
+  "version": "1.0.0",
+  "description": "自动抓取正文与支撑文献独立 PDF，支持 Word (.docx/.doc) 静默转 PDF、Edge 红标预览、禁用网页快照及出版商按需开关。",
+  "author": "wxs0625",
+  "homepage_url": "https://github.com/wxs0625/zotero-si-auto-attach",
+  "icons": {
+    "48": "content/icons/favicon.svg",
+    "96": "content/icons/favicon.svg"
+  },
+  "applications": {
+    "zotero": {
+      "id": "siautoattach@local.zotero.org",
+      "strict_min_version": "6.999",
+      "strict_max_version": "99.*",
+      "update_url": "https://github.com/wxs0625/zotero-si-auto-attach/releases/download/release/update.json"
+    }
+  }
+}

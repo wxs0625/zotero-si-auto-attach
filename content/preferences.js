@@ -1,0 +1,1 @@
+// Kept intentionally lightweight; handlers live on Zotero.SIAutoAttach

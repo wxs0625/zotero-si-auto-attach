@@ -1,0 +1,594 @@
+{
+	"translatorID": "9f8c6e42-4b2a-4d7e-9c1f-2a6b8e3d5f02",
+	"label": "Supporting Information Auto-Attach",
+	"creator": "SI Auto-Attach Plugin",
+	"target": "__TARGET_REGEX__",
+	"minVersion": "5.0",
+	"maxVersion": "",
+	"priority": 50,
+	"inRepository": false,
+	"translatorType": 4,
+	"browserSupport": "gcsibv",
+	"lastUpdated": "__LAST_UPDATED__"
+}
+
+/*
+ * Generated automatically by SI Auto-Attach (siautoattach@local.zotero.org).
+ * Do not edit manually; configure options in Zotero Settings -> SI Auto-Attach.
+ */
+
+const SIA_CONFIG = __SIA_CONFIG_JSON__;
+
+const TRANSLATOR_IDS = {
+	WILEY: 'fe728bc9-595a-4f03-98fc-766f1d8d0936',
+	SILVERCHAIR: '3bae3a55-f021-4b59-8a14-43701f336adf',
+	ATYPON: '5af42734-7cd5-4c69-97fc-bc406999bdba',
+	RSC: 'ca0e7488-ef20-4485-8499-9c47e60dcfa7',
+	NATURE: '6614a99-479a-4524-8e30-686e4d66663e',
+	SPRINGER: 'd6c6210a-297c-4b2c-8c43-48cb503cc49e',
+	SCIENCEDIRECT: 'b6d0a7a-d076-48ae-b2f0-b6de28b194e',
+	CELL: 'f26cfb71-efd7-47ae-a28c-d4d8852096bd'
+};
+
+function getHost(url) {
+	try {
+		return new URL(url).hostname.toLowerCase();
+	}
+	catch (e) {
+		return '';
+	}
+}
+
+function hasSilverchairArticleId(doc) {
+	if (!doc || !doc.querySelector) return false;
+	return !!(
+		doc.querySelector('.citation-download-wrap input[name="resourceId"]')
+		|| doc.querySelector('a[data-article-id]')
+		|| doc.querySelector('[data-resource-id]')
+		|| doc.querySelector('a[href*="/Citation/Download"]')
+	);
+}
+
+function resolveRoute(doc, url) {
+	if (!doc || doc.contentType === 'application/pdf') return null;
+	if (!SIA_CONFIG.includeSi) return null;
+	const host = getHost(url);
+	if (!host) return null;
+
+	if (SIA_CONFIG.publishers.wiley && (host === 'onlinelibrary.wiley.com' || host.endsWith('.onlinelibrary.wiley.com'))) {
+		if (/\/(toc|results|doSearch|mainSearch\?|book\/|cochranelibrary\/)/i.test(url)) return null;
+		if (doc.querySelector('meta[name="citation_book_title"]')) return null;
+		if (/\/doi\/(?:(?:abs|full|epdf|pdf|pdfdirect)\/)?10\./i.test(url)) {
+			return { publisher: 'wiley', delegateId: TRANSLATOR_IDS.WILEY, itemType: 'journalArticle' };
+		}
+		return null;
+	}
+
+	if (SIA_CONFIG.publishers.acs && host === 'pubs.acs.org') {
+		if (/\/(article|fullarticle|advance-article|advance-article-abstract|article-abstract)(\/|\.aspx)/i.test(url)
+			&& hasSilverchairArticleId(doc)) {
+			return { publisher: 'silverchair', delegateId: TRANSLATOR_IDS.SILVERCHAIR, itemType: 'journalArticle' };
+		}
+		if (/\/doi\/(?:(?:abs|abstract|full|pdf)\/)?10\./i.test(url)
+			&& !/\/(toc\/|action\/doSearch)/i.test(url)) {
+			return { publisher: 'acs-atypon', delegateId: TRANSLATOR_IDS.ATYPON, itemType: 'journalArticle' };
+		}
+		return null;
+	}
+
+	if (SIA_CONFIG.publishers.rsc && (host === 'pubs.rsc.org' || host === 'www.pubs.rsc.org')) {
+		if (/\/(article|fullarticle|advance-article|advance-article-abstract|article-abstract)(\/|\.aspx)/i.test(url)
+			&& hasSilverchairArticleId(doc)) {
+			return { publisher: 'silverchair', delegateId: TRANSLATOR_IDS.SILVERCHAIR, itemType: 'journalArticle' };
+		}
+		if (/\/content\/articlelanding\//i.test(url)
+			&& doc.querySelector('meta[name="citation_title"]')) {
+			return { publisher: 'rsc-legacy', delegateId: TRANSLATOR_IDS.RSC, itemType: 'journalArticle' };
+		}
+		return null;
+	}
+
+	if (SIA_CONFIG.publishers.nature && (host === 'nature.com' || host === 'www.nature.com')) {
+		if (/\/articles\/[^/?#]+/i.test(url)
+			&& !/\/(toc|search\?|volumes\/|archive\/)/i.test(url)
+			&& (doc.querySelector('meta[name="citation_title"]') || doc.querySelector('meta[name="dc.title"]'))) {
+			return { publisher: 'nature', delegateId: TRANSLATOR_IDS.NATURE, itemType: 'journalArticle' };
+		}
+		return null;
+	}
+
+	if (SIA_CONFIG.publishers.springer && host === 'link.springer.com') {
+		if (/\/article\/10\./i.test(url) && doc.head && doc.head.getElementsByTagName('meta').length) {
+			return { publisher: 'springer', delegateId: TRANSLATOR_IDS.SPRINGER, itemType: 'journalArticle' };
+		}
+		return null;
+	}
+
+	if (SIA_CONFIG.publishers.sciencedirect && /science-?direct\.com$/i.test(host)) {
+		if (!doc.body || !doc.body.textContent.trim()) return null;
+		if (url.includes('_ob=DownloadURL')
+			|| url.includes('/science/advertisement/')
+			|| url.includes('/pdfft')
+			|| /\.pdf(?:[?#]|$)/i.test(url)
+			|| doc.title === 'ScienceDirect Login'
+			|| doc.title === 'ScienceDirect - Dummy') {
+			return null;
+		}
+		if (/\/science\/article\/(?:abs\/)?pii\//i.test(url)) {
+			return { publisher: 'sciencedirect', delegateId: TRANSLATOR_IDS.SCIENCEDIRECT, itemType: 'journalArticle' };
+		}
+		return null;
+	}
+
+	if (SIA_CONFIG.publishers.cell && (host === 'cell.com' || host.endsWith('.cell.com'))) {
+		if (/\/(fulltext|abstract)\//i.test(url) && doc.querySelector('meta[name="citation_journal_title"]')) {
+			return { publisher: 'cell', delegateId: TRANSLATOR_IDS.CELL, itemType: 'journalArticle' };
+		}
+		return null;
+	}
+
+	if (SIA_CONFIG.publishers.science && (host === 'science.org' || host === 'www.science.org')) {
+		if (/\/doi\/(?:(?:abs|abstract|full|pdf|epdf)\/)?10\./i.test(url)
+			&& !/\/(toc\/|action\/doSearch)/i.test(url)) {
+			return { publisher: 'science', delegateId: TRANSLATOR_IDS.ATYPON, itemType: 'journalArticle' };
+		}
+		return null;
+	}
+
+	return null;
+}
+
+function detectWeb(doc, url) {
+	const route = resolveRoute(doc, url);
+	return route ? route.itemType : false;
+}
+
+function resolveAbsUrl(href, baseUrl) {
+	if (!href) return null;
+	try {
+		const cleaned = href.replace(/&amp;/g, '&').trim();
+		if (!cleaned || cleaned.startsWith('javascript:') || cleaned.startsWith('#')) return null;
+		return new URL(cleaned, baseUrl).href;
+	}
+	catch (e) {
+		return null;
+	}
+}
+
+function getSiFileExt(href, containerText) {
+	if (!href) return null;
+	if (/\.pdf(?:[?#&]|$)/i.test(href)
+		|| /\/article-supplement\/\d+\/pdf\//i.test(href)
+		|| /[?&]file=[^&]+\.pdf(?:&|$)/i.test(href)) {
+		return 'pdf';
+	}
+	if (/\.docx(?:[?#&]|$)/i.test(href)
+		|| /\/article-supplement\/\d+\/docx\//i.test(href)
+		|| /[?&]file=[^&]+\.docx(?:&|$)/i.test(href)) {
+		return 'docx';
+	}
+	if (/\.doc(?:[?#&]|$)/i.test(href)
+		|| /\/article-supplement\/\d+\/doc\//i.test(href)
+		|| /[?&]file=[^&]+\.doc(?:&|$)/i.test(href)) {
+		return 'doc';
+	}
+	if (containerText && /\bpdf\s+file\b/i.test(containerText)) {
+		return 'pdf';
+	}
+	return null;
+}
+
+function isExcludedNonSiText(label) {
+	if (!SIA_CONFIG.excludeNonSi || !label) return false;
+	return /article\s+plus\s+supplement|peer\s+review|reporting\s+summary|editorial\s+policy|description\s+of\s+additional\s+supplementary|standardized\s+data\s+reporting|checklist|transparent\s+peer|source\s+data|graphical\s+abstract|highlights/i.test(label);
+}
+
+function normalizeUrlForDedup(rawUrl) {
+	try {
+		const u = new URL(rawUrl);
+		u.hash = '';
+		return u.href;
+	}
+	catch (e) {
+		return rawUrl;
+	}
+}
+
+function pickPdfOrDocFallback(candidates) {
+	if (!candidates || !candidates.length) return [];
+	const pdfs = candidates.filter(c => c.ext === 'pdf');
+	if (pdfs.length) return pdfs;
+	if (!SIA_CONFIG.convertDocxToPdf) return [];
+	return candidates.filter(c => c.ext === 'docx' || c.ext === 'doc');
+}
+
+function extractWileyLinksFromHtml(html, baseUrl) {
+	const found = [];
+	const seen = new Set();
+	const regex = /(?:href\s*=\s*["']?)(\/action\/downloadSupplement\?[^"'\s<>]+|https?:\/\/[^"'\s<>]+\/action\/downloadSupplement\?[^"'\s<>]+|\/doi\/suppl\/[^"'\s<>]+\/suppl_file\/[^"'\s<>]+)/gi;
+	let match;
+	while ((match = regex.exec(html)) !== null) {
+		const abs = resolveAbsUrl(match[1], baseUrl);
+		const ext = getSiFileExt(abs);
+		if (!abs || !ext) continue;
+		const key = normalizeUrlForDedup(abs);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		found.push({ url: abs, label: '', ext });
+	}
+	return pickPdfOrDocFallback(found);
+}
+
+async function findWileySupportingPdfs(doc, url) {
+	const results = [];
+	const seen = new Set();
+
+	const addCandidate = (href, label) => {
+		const abs = resolveAbsUrl(href, url);
+		const ext = getSiFileExt(abs);
+		if (!abs || !ext) return;
+		const key = normalizeUrlForDedup(abs);
+		if (seen.has(key)) return;
+		seen.add(key);
+		results.push({ url: abs, label: (label || '').trim(), ext });
+	};
+
+	const selectors = [
+		'a[href*="/action/downloadSupplement"]',
+		'a[href*="/suppl_file/"]',
+		'section.article-section__supporting a[href]',
+		'[id*="-supinfo-"] a[href]',
+		'table.support-info__table a[href]'
+	];
+	for (const a of doc.querySelectorAll(selectors.join(', '))) {
+		addCandidate(a.getAttribute('href') || a.href, a.textContent);
+	}
+	const pickedDom = pickPdfOrDocFallback(results);
+	if (pickedDom.length) return pickedDom;
+
+	if (doc.documentElement && doc.documentElement.innerHTML) {
+		const fromRaw = extractWileyLinksFromHtml(doc.documentElement.innerHTML, url);
+		if (fromRaw.length) return fromRaw;
+	}
+
+	const candidateEndpoints = [];
+	const supplEl = doc.querySelector('[data-suppl]');
+	if (supplEl) {
+		const attrVal = supplEl.getAttribute('data-suppl');
+		if (attrVal) {
+			const abs1 = resolveAbsUrl(attrVal, url);
+			if (abs1) candidateEndpoints.push(abs1);
+			const noQuery = attrVal.split('?')[0];
+			const abs2 = resolveAbsUrl(noQuery, url);
+			if (abs2 && abs2 !== abs1) candidateEndpoints.push(abs2);
+		}
+	}
+
+	for (const endpoint of candidateEndpoints) {
+		try {
+			const html = await requestText(endpoint, {
+				headers: { 'X-Requested-With': 'XMLHttpRequest' }
+			});
+			if (html) {
+				const extracted = extractWileyLinksFromHtml(html, url);
+				if (extracted.length) return extracted;
+			}
+		}
+		catch (e) {
+			Z.debug('SI Auto-Attach (Wiley) fetch failed for ' + endpoint + ': ' + e);
+		}
+	}
+
+	return [];
+}
+
+function findSilverchairSupportingPdfs(doc, url) {
+	const results = [];
+	const seen = new Set();
+
+	const addCandidate = (link) => {
+		if (!link) return;
+		const rawHref = link.getAttribute('href') || link.href;
+		const abs = resolveAbsUrl(rawHref, url);
+		if (!abs) return;
+		const containerText = (link.parentElement ? link.parentElement.textContent : link.textContent) || '';
+		const ext = getSiFileExt(abs, containerText);
+		if (!ext) return;
+		const key = normalizeUrlForDedup(abs);
+		if (seen.has(key)) return;
+		seen.add(key);
+		results.push({ url: abs, label: (link.textContent || '').trim(), ext });
+	};
+
+	for (const a of doc.querySelectorAll('.dataSuppLink a[href]')) {
+		addCandidate(a);
+	}
+	if (!results.length) {
+		for (const a of doc.querySelectorAll('a.supplementary-material-link[href*="/article-supplement/"], a[href*="/article-supplement/"]')) {
+			addCandidate(a);
+		}
+	}
+	return pickPdfOrDocFallback(results);
+}
+
+function findAcsAtyponSupportingPdfs(doc, url) {
+	const results = [];
+	const seen = new Set();
+	const selectors = [
+		'a[href*="/doi/suppl/"]',
+		'a[href*="/suppl_file/"]',
+		'.supInfoBox a[href]',
+		'#supInfoBox a[href]'
+	];
+	for (const a of doc.querySelectorAll(selectors.join(', '))) {
+		const abs = resolveAbsUrl(a.getAttribute('href') || a.href, url);
+		const ext = getSiFileExt(abs);
+		if (!abs || !ext) continue;
+		const key = normalizeUrlForDedup(abs);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		results.push({ url: abs, label: (a.textContent || '').trim(), ext });
+	}
+	return pickPdfOrDocFallback(results);
+}
+
+function findRscLegacySupportingPdfs(doc, url) {
+	const results = [];
+	const seen = new Set();
+	for (const a of doc.querySelectorAll('.list__item-link[href], a[href*="rsc.org/suppdata/"], a[href*="/article-supplement/"]')) {
+		const abs = resolveAbsUrl(a.getAttribute('href') || a.href, url);
+		if (!abs) continue;
+		const txt = (a.textContent || '').trim();
+		const ext = getSiFileExt(abs, txt) || (/supplementary\s+information/i.test(txt) ? 'pdf' : null);
+		if (!ext) continue;
+		const key = normalizeUrlForDedup(abs);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		results.push({ url: abs, label: txt, ext });
+	}
+	return pickPdfOrDocFallback(results);
+}
+
+function findNatureSpringerSupportingPdfs(doc, url) {
+	const all = [];
+	const seen = new Set();
+	const selectors = [
+		'a[data-test="supp-info-link"][href]',
+		'section#supplementary-information a[href]',
+		'#Sec-Supplementary a[href]',
+		'a[href*="MOESM"][href]'
+	];
+	for (const a of doc.querySelectorAll(selectors.join(', '))) {
+		const abs = resolveAbsUrl(a.getAttribute('href') || a.href, url);
+		const ext = getSiFileExt(abs);
+		if (!abs || !ext) continue;
+		const key = normalizeUrlForDedup(abs);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const container = a.closest('.c-article-supplementary__item, div, li') || a;
+		const label = ((a.textContent || '') + ' ' + (a.getAttribute('data-track-label') || '') + ' ' + (container.textContent || '').slice(0, 180)).trim();
+		all.push({ url: abs, label, ext });
+	}
+	if (!all.length) return [];
+
+	const filtered = all.filter(c => !isExcludedNonSiText(c.label));
+	const pool = pickPdfOrDocFallback(filtered.length ? filtered : all);
+	if (!SIA_CONFIG.excludeNonSi) return pool;
+	const preferred = pool.filter(c => /supplementary\s+information|supporting\s+information|electronic\s+supplementary/i.test(c.label));
+	if (preferred.length) return [preferred[0]];
+	if (pool.length) return [pool[0]];
+	return [];
+}
+
+function findScienceDirectCellSupportingPdfs(doc, url) {
+	const all = [];
+	const seen = new Set();
+	const selectors = [
+		'.e-component a.download-link[href]',
+		'a[href*="ars.els-cdn.com"][href*="mmc"][href]',
+		'a[href*="-mmc"][href]',
+		'a[href*="/cms/10.1016/"][href]',
+		'.supplemental-information a[href]'
+	];
+	for (const a of doc.querySelectorAll(selectors.join(', '))) {
+		const abs = resolveAbsUrl(a.getAttribute('href') || a.href, url);
+		const ext = getSiFileExt(abs);
+		if (!abs || !ext) continue;
+		const key = normalizeUrlForDedup(abs);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		const container = a.closest('[class*="e-component"], [id^="mmc"], .attachment, .supplemental-information, div, p') || a;
+		const label = ((a.textContent || '') + ' ' + (container.textContent || '').slice(0, 220)).trim();
+		all.push({ url: abs, label, ext });
+	}
+
+	if (!all.length && doc.documentElement && doc.documentElement.innerHTML) {
+		const eidRegex = /1-s2\.0-[A-Z0-9]+-mmc\d+\.(?:pdf|docx?)/gi;
+		let m;
+		while ((m = eidRegex.exec(doc.documentElement.innerHTML)) !== null) {
+			const abs = 'https://ars.els-cdn.com/content/image/' + m[0];
+			const ext = getSiFileExt(abs);
+			const key = normalizeUrlForDedup(abs);
+			if (!ext || seen.has(key)) continue;
+			seen.add(key);
+			all.push({ url: abs, label: m[0], ext });
+		}
+	}
+
+	if (!all.length) return [];
+
+	const filtered = all.filter(c => !isExcludedNonSiText(c.label));
+	const pool = pickPdfOrDocFallback(filtered);
+	if (!SIA_CONFIG.excludeNonSi) return pool;
+	const preferred = pool.filter(c => /document\s*s1|supplemental\s+information|supporting\s+information|supplementary|mmc1\./i.test(c.label + ' ' + c.url));
+	if (preferred.length) return [preferred[0]];
+	if (pool.length) return [pool[0]];
+	return [];
+}
+
+function findScienceSupportingPdfs(doc, url) {
+	const results = [];
+	const seen = new Set();
+	const selectors = [
+		'section#supplementary-materials a[href]',
+		'.supplementary-materials a[href]',
+		'a[href*="/doi/suppl/"][href]',
+		'a[href*="/action/downloadSupplement"][href]'
+	];
+	for (const a of doc.querySelectorAll(selectors.join(', '))) {
+		const abs = resolveAbsUrl(a.getAttribute('href') || a.href, url);
+		const ext = getSiFileExt(abs);
+		if (!abs || !ext) continue;
+		const key = normalizeUrlForDedup(abs);
+		if (seen.has(key)) continue;
+		seen.add(key);
+		results.push({ url: abs, label: (a.textContent || '').trim(), ext });
+	}
+	return pickPdfOrDocFallback(results);
+}
+
+async function findSupportingInfoPDFs(route, doc, url) {
+	switch (route.publisher) {
+		case 'wiley':
+			return await findWileySupportingPdfs(doc, url);
+		case 'silverchair':
+			return findSilverchairSupportingPdfs(doc, url);
+		case 'acs-atypon':
+			return findAcsAtyponSupportingPdfs(doc, url);
+		case 'rsc-legacy':
+			return findRscLegacySupportingPdfs(doc, url);
+		case 'nature':
+		case 'springer':
+			return findNatureSpringerSupportingPdfs(doc, url);
+		case 'sciencedirect':
+		case 'cell':
+			return findScienceDirectCellSupportingPdfs(doc, url);
+		case 'science':
+			return findScienceSupportingPdfs(doc, url);
+		default:
+			return [];
+	}
+}
+
+async function prepareSupportingInfoAttachments(siList, pageUrl) {
+	if (!siList || !siList.length) return [];
+	const port = parseInt(SIA_CONFIG.converterPort, 10) || 23120;
+	const localConverter = 'http://127.0.0.1:' + port;
+	const needDocxConvert = SIA_CONFIG.convertDocxToPdf && SIA_CONFIG.redIconPreview
+		&& siList.some(si => si.ext === 'docx' || si.ext === 'doc');
+	let converterAlive = false;
+
+	if (needDocxConvert) {
+		try {
+			const ping = await requestText(localConverter + '/ping');
+			converterAlive = !!(ping && ping.includes('ok'));
+		}
+		catch (e) {
+			converterAlive = false;
+		}
+	}
+
+	const prepared = [];
+	for (const si of siList) {
+		if (si.ext === 'pdf') {
+			prepared.push({
+				url: si.url,
+				rawUrl: si.url,
+				mimeType: 'application/pdf',
+				isPdf: true
+			});
+			continue;
+		}
+
+		let useLocalPdf = false;
+		if (converterAlive) {
+			try {
+				const prepUrl = `${localConverter}/prepare?url=${encodeURIComponent(si.url)}&ref=${encodeURIComponent(pageUrl)}&ext=${encodeURIComponent(si.ext)}`;
+				const respText = await requestText(prepUrl);
+				const parsed = respText ? JSON.parse(respText) : null;
+				useLocalPdf = !!(parsed && parsed.ready);
+			}
+			catch (e) {
+				useLocalPdf = false;
+			}
+		}
+
+		if (useLocalPdf) {
+			const convUrl = `${localConverter}/docx2pdf?url=${encodeURIComponent(si.url)}&ref=${encodeURIComponent(pageUrl)}&ext=${encodeURIComponent(si.ext)}`;
+			prepared.push({
+				url: convUrl,
+				rawUrl: si.url,
+				mimeType: 'application/pdf',
+				isPdf: true
+			});
+		}
+		else {
+			prepared.push({
+				url: si.url,
+				rawUrl: si.url,
+				mimeType: undefined,
+				isPdf: false
+			});
+		}
+	}
+	return prepared;
+}
+
+function appendSupportingInfo(item, preparedList) {
+	if (!preparedList || !preparedList.length) return;
+	if (!Array.isArray(item.attachments)) item.attachments = [];
+
+	const existingUrls = new Set(
+		item.attachments
+			.map(att => att && att.url ? normalizeUrlForDedup(att.url) : null)
+			.filter(Boolean)
+	);
+
+	let count = 0;
+	for (const si of preparedList) {
+		const rawKey = normalizeUrlForDedup(si.rawUrl);
+		const targetKey = normalizeUrlForDedup(si.url);
+		if (existingUrls.has(rawKey) || existingUrls.has(targetKey)) continue;
+		existingUrls.add(rawKey);
+		existingUrls.add(targetKey);
+		count += 1;
+		const att = {
+			url: si.url,
+			title: count === 1 ? 'Supporting Information PDF' : `Supporting Information PDF (${count})`,
+			snapshot: true
+		};
+		if (si.mimeType) {
+			att.mimeType = si.mimeType;
+		}
+		item.attachments.push(att);
+	}
+}
+
+async function doWeb(doc, url) {
+	const route = resolveRoute(doc, url);
+	if (!route) return;
+
+	let preparedList = [];
+	try {
+		const siList = await findSupportingInfoPDFs(route, doc, url);
+		Z.debug(`SI Auto-Attach (${route.publisher}): found ${siList.length} SI file(s)`);
+		preparedList = await prepareSupportingInfoAttachments(siList, url);
+	}
+	catch (e) {
+		Z.debug('SI Auto-Attach error while finding SI: ' + e);
+	}
+
+	const translator = Zotero.loadTranslator('web');
+	translator.setTranslator(route.delegateId);
+	translator.setDocument(doc);
+	translator.setHandler('itemDone', function (obj, item) {
+		try {
+			appendSupportingInfo(item, preparedList);
+		}
+		catch (e) {
+			Z.debug('SI Auto-Attach error appending SI: ' + e);
+		}
+		item.complete();
+	});
+	await translator.translate();
+}

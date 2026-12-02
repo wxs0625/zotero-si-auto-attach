@@ -1,0 +1,68 @@
+<vbox id="zotero-prefpane-siautoattach" onload="Zotero.SIAutoAttach.onPrefsLoad(window)">
+  <linkset>
+    <html:link rel="localization" href="siautoattach-addon.ftl"/>
+  </linkset>
+
+  <groupbox>
+    <label><html:h2 data-l10n-id="siautoattach-pref-general-title"/></label>
+    <checkbox id="siautoattach-enabled"
+              preference="extensions.zotero.siautoattach.enabled"
+              data-l10n-id="siautoattach-pref-enabled"
+              native="true"/>
+    <description style="margin-left: 24px; color: var(--fill-secondary); font-size: 0.9em;" data-l10n-id="siautoattach-pref-enabled-help"/>
+    <checkbox id="siautoattach-includeSi"
+              preference="extensions.zotero.siautoattach.includeSi"
+              data-l10n-id="siautoattach-pref-include-si"
+              native="true"/>
+    <checkbox id="siautoattach-disableSnapshots"
+              preference="extensions.zotero.siautoattach.disableSnapshots"
+              data-l10n-id="siautoattach-pref-disable-snapshots"
+              native="true"/>
+    <checkbox id="siautoattach-excludeNonSi"
+              preference="extensions.zotero.siautoattach.excludeNonSi"
+              data-l10n-id="siautoattach-pref-exclude-non-si"
+              native="true"/>
+  </groupbox>
+
+  <groupbox>
+    <label><html:h2 data-l10n-id="siautoattach-pref-word-title"/></label>
+    <checkbox id="siautoattach-convertDocxToPdf"
+              preference="extensions.zotero.siautoattach.convertDocxToPdf"
+              data-l10n-id="siautoattach-pref-convert-docx"
+              native="true"/>
+    <checkbox id="siautoattach-redIconPreview"
+              preference="extensions.zotero.siautoattach.redIconPreview"
+              data-l10n-id="siautoattach-pref-red-icon"
+              native="true"/>
+    <hbox align="center" style="margin-left: 24px; margin-top: 4px;">
+      <label data-l10n-id="siautoattach-pref-port-label" control="siautoattach-converterPort"/>
+      <html:input id="siautoattach-converterPort"
+                  type="number"
+                  min="1024"
+                  max="65535"
+                  preference="extensions.zotero.siautoattach.converterPort"
+                  style="width: 100px;"/>
+    </hbox>
+  </groupbox>
+
+  <groupbox>
+    <label><html:h2 data-l10n-id="siautoattach-pref-publishers-title"/></label>
+    <checkbox id="siautoattach-pub_wiley" preference="extensions.zotero.siautoattach.pub_wiley" data-l10n-id="siautoattach-pref-pub-wiley" native="true"/>
+    <checkbox id="siautoattach-pub_acs" preference="extensions.zotero.siautoattach.pub_acs" data-l10n-id="siautoattach-pref-pub-acs" native="true"/>
+    <checkbox id="siautoattach-pub_rsc" preference="extensions.zotero.siautoattach.pub_rsc" data-l10n-id="siautoattach-pref-pub-rsc" native="true"/>
+    <checkbox id="siautoattach-pub_nature" preference="extensions.zotero.siautoattach.pub_nature" data-l10n-id="siautoattach-pref-pub-nature" native="true"/>
+    <checkbox id="siautoattach-pub_springer" preference="extensions.zotero.siautoattach.pub_springer" data-l10n-id="siautoattach-pref-pub-springer" native="true"/>
+    <checkbox id="siautoattach-pub_sciencedirect" preference="extensions.zotero.siautoattach.pub_sciencedirect" data-l10n-id="siautoattach-pref-pub-sciencedirect" native="true"/>
+    <checkbox id="siautoattach-pub_cell" preference="extensions.zotero.siautoattach.pub_cell" data-l10n-id="siautoattach-pref-pub-cell" native="true"/>
+    <checkbox id="siautoattach-pub_science" preference="extensions.zotero.siautoattach.pub_science" data-l10n-id="siautoattach-pref-pub-science" native="true"/>
+  </groupbox>
+
+  <groupbox>
+    <label><html:h2 data-l10n-id="siautoattach-pref-tools-title"/></label>
+    <description id="siautoattach-status-text" style="margin-bottom: 6px;">正在检测本地环境...</description>
+    <hbox style="gap: 8px;">
+      <button id="siautoattach-btn-refresh" label="刷新转换器并检查服务" oncommand="Zotero.SIAutoAttach.onPrefsRefresh(window)"/>
+      <button id="siautoattach-btn-clearcache" label="清理 Word 转 PDF 缓存" oncommand="Zotero.SIAutoAttach.onPrefsClearCache(window)"/>
+    </hbox>
+  </groupbox>
+</vbox>

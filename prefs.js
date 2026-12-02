@@ -1,0 +1,15 @@
+pref("extensions.zotero.siautoattach.enabled", true);
+pref("extensions.zotero.siautoattach.includeSi", true);
+pref("extensions.zotero.siautoattach.disableSnapshots", true);
+pref("extensions.zotero.siautoattach.excludeNonSi", true);
+pref("extensions.zotero.siautoattach.convertDocxToPdf", true);
+pref("extensions.zotero.siautoattach.redIconPreview", true);
+pref("extensions.zotero.siautoattach.converterPort", 23120);
+pref("extensions.zotero.siautoattach.pub_wiley", true);
+pref("extensions.zotero.siautoattach.pub_acs", true);
+pref("extensions.zotero.siautoattach.pub_rsc", true);
+pref("extensions.zotero.siautoattach.pub_nature", true);
+pref("extensions.zotero.siautoattach.pub_springer", true);
+pref("extensions.zotero.siautoattach.pub_sciencedirect", true);
+pref("extensions.zotero.siautoattach.pub_cell", true);
+pref("extensions.zotero.siautoattach.pub_science", true);
