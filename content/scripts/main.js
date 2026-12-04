@@ -16,6 +16,10 @@ Zotero.SIAutoAttach = (function () {
 	];
 	const PLAIN_UA_PUBLISHER_HOSTS = [
 		"onlinelibrary.wiley.com",
+		"advanced.onlinelibrary.wiley.com",
+		"chemistry-europe.onlinelibrary.wiley.com",
+		"anthrosource.onlinelibrary.wiley.com",
+		"linkinghub.elsevier.com",
 		"pubs.acs.org",
 		"pubs.rsc.org",
 		"www.nature.com",
@@ -851,17 +855,20 @@ Zotero.SIAutoAttach = (function () {
 		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
 	}
 
-	function isChallengeHtml(html, status) {
+	function isChallengeHtml(html, status, finalUrl) {
+		if (finalUrl && /\/action\/cookieAbsent/i.test(String(finalUrl))) {
+			return true;
+		}
 		const head = String(html || "").slice(0, 12000);
 		if (status === 403 || status === 503) {
 			if (!head.trim() || /just a moment|checking your browser|cf_chl_|challenges\.cloudflare\.com|enable javascript and cookies|attention required|verify you are human|captcha/i.test(head)) {
 				return true;
 			}
 		}
-		if (/<title>\s*(?:just a moment|attention required|one more step|access denied|robot or human)/i.test(head.slice(0, 4000))) {
+		if (/<title>\s*(?:just a moment|attention required|one more step|access denied|robot or human|cookie absent)/i.test(head.slice(0, 4000))) {
 			return true;
 		}
-		if (/window\._cf_chl_opt|\/cdn-cgi\/challenge-platform\//i.test(head)) {
+		if (/window\._cf_chl_opt|\/cdn-cgi\/challenge-platform\/|action\/cookieAbsent/i.test(head)) {
 			return true;
 		}
 		return false;
@@ -927,7 +934,7 @@ Zotero.SIAutoAttach = (function () {
 					const html = String(data?.documentHTML || "");
 					const status = data?.channelInfo?.responseStatus || 200;
 					const curSpec = browser.currentURI?.spec || url;
-					if (curSpec && !curSpec.startsWith("about:") && html.length > 200 && !isChallengeHtml(html, status)) {
+					if (curSpec && !curSpec.startsWith("about:") && html.length > 200 && !isChallengeHtml(html, status, curSpec)) {
 						return { url: curSpec, html };
 					}
 				} catch (_) {}
@@ -1004,7 +1011,7 @@ Zotero.SIAutoAttach = (function () {
 							if (ci && typeof ci.responseStatus === "number") status = ci.responseStatus;
 						} catch (_) {}
 
-						if (html.length > 400 && !isChallengeHtml(html, status)) {
+						if (html.length > 400 && !isChallengeHtml(html, status, curSpec)) {
 							stableCleanCount += 1;
 							if (stableCleanCount >= 2) {
 								if (batchCtx && host) batchCtx.viewerClearedHosts.add(host);
@@ -1034,7 +1041,18 @@ Zotero.SIAutoAttach = (function () {
 		});
 	}
 
-	async function fetchHtmlForItem(url, { allowViewer = true, xhr = false, referer = "", onNeedViewer = null, batchCtx = null } = {}) {
+	function extractMetaRefreshUrl(html, baseUrl) {
+		if (!html || html.length > 15000) return null;
+		const m = html.match(/<meta[^>]+http-equiv\s*=\s*["']?refresh["']?[^>]+content\s*=\s*["'][^"']*url\s*=\s*'?([^"';>]+)'?["']/i);
+		if (!m || !m[1]) return null;
+		try {
+			return new URL(m[1].replace(/&amp;/g, "&").trim(), baseUrl).href;
+		} catch (_) {
+			return null;
+		}
+	}
+
+	async function fetchHtmlForItem(url, { allowViewer = true, xhr = false, referer = "", onNeedViewer = null, batchCtx = null, _hop = 0 } = {}) {
 		if (batchCtx?.cancelled) return null;
 		const host = getHostSafe(url);
 		if (host) {
@@ -1043,6 +1061,7 @@ Zotero.SIAutoAttach = (function () {
 
 		let sawChallenge = false;
 		let cancelReq = null;
+		let targetForBrowser = url;
 		try {
 			const headers = {
 				"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -1050,7 +1069,7 @@ Zotero.SIAutoAttach = (function () {
 			if (xhr) headers["X-Requested-With"] = "XMLHttpRequest";
 			if (referer) headers["Referer"] = referer;
 			const resp = await Zotero.HTTP.request("GET", url, {
-				timeout: 18000,
+				timeout: 45000,
 				successCodes: false,
 				headers,
 				cancellerReceiver: (fn) => {
@@ -1060,11 +1079,20 @@ Zotero.SIAutoAttach = (function () {
 			});
 			const finalUrl = resp.responseURL || url;
 			const html = String(resp.responseText || "");
-			if (resp.status >= 200 && resp.status < 400 && html && !isChallengeHtml(html, resp.status)) {
+			if (resp.status >= 200 && resp.status < 400 && html && !isChallengeHtml(html, resp.status, finalUrl)) {
+				if (_hop < 2) {
+					const refreshUrl = extractMetaRefreshUrl(html, finalUrl);
+					if (refreshUrl && refreshUrl !== finalUrl) {
+						return await fetchHtmlForItem(refreshUrl, { allowViewer, xhr: false, referer: finalUrl, onNeedViewer, batchCtx, _hop: _hop + 1 });
+					}
+				}
 				return { url: finalUrl, html };
 			}
-			if (isChallengeHtml(html, resp.status) || resp.status === 403 || resp.status === 503) {
+			if (isChallengeHtml(html, resp.status, finalUrl) || resp.status === 403 || resp.status === 503) {
 				sawChallenge = true;
+				if (finalUrl && !/\/action\/cookieAbsent/i.test(finalUrl)) {
+					targetForBrowser = finalUrl;
+				}
 			} else {
 				return null;
 			}
@@ -1076,19 +1104,24 @@ Zotero.SIAutoAttach = (function () {
 
 		if (!sawChallenge || batchCtx?.cancelled) return null;
 
-		const hiddenPage = await fetchHtmlViaHiddenBrowser(url, { maxWaitMs: 8000, batchCtx });
+		const bHost = getHostSafe(targetForBrowser) || host;
+		if (bHost) {
+			try { Zotero.VersionHeader?.registerPlainUAHost?.(bHost); } catch (_) {}
+		}
+
+		const hiddenPage = await fetchHtmlViaHiddenBrowser(targetForBrowser, { maxWaitMs: 9000, batchCtx });
 		if (hiddenPage) return hiddenPage;
 
 		if (allowViewer && !batchCtx?.cancelled) {
-			if (batchCtx && host && (batchCtx.viewerCancelledHosts.has(host) || batchCtx.viewerPromptedHosts.has(host))) {
-				if (batchCtx.viewerClearedHosts.has(host)) {
-					return await fetchHtmlForItem(url, { allowViewer: false, xhr, referer, batchCtx });
+			if (batchCtx && bHost && (batchCtx.viewerCancelledHosts.has(bHost) || batchCtx.viewerPromptedHosts.has(bHost))) {
+				if (batchCtx.viewerClearedHosts.has(bHost)) {
+					return await fetchHtmlForItem(targetForBrowser, { allowViewer: false, xhr, referer, batchCtx, _hop: _hop + 1 });
 				}
 				return null;
 			}
-			if (batchCtx && host) batchCtx.viewerPromptedHosts.add(host);
+			if (batchCtx && bHost) batchCtx.viewerPromptedHosts.add(bHost);
 			try { onNeedViewer?.(); } catch (_) {}
-			const viewerPage = await fetchHtmlViaViewer(url, { batchCtx });
+			const viewerPage = await fetchHtmlViaViewer(targetForBrowser, { batchCtx });
 			if (viewerPage) return viewerPage;
 		}
 		return null;
@@ -1190,21 +1223,75 @@ Zotero.SIAutoAttach = (function () {
 	}
 
 	function extractWileySupplUrl(html, baseUrl, doi) {
+		const origin = (() => {
+			try {
+				const u = new URL(baseUrl || "");
+				if (/onlinelibrary\.wiley\.com$/i.test(u.hostname)) return u.origin;
+			} catch (_) {}
+			return "https://onlinelibrary.wiley.com";
+		})();
+
 		if (html) {
 			const m = html.match(/data-suppl\s*=\s*["']([^"']+)["']/i);
 			if (m && m[1]) {
 				try {
-					return new URL(m[1].replace(/&amp;/g, "&").split("?")[0], baseUrl || "https://onlinelibrary.wiley.com/").href;
+					return new URL(m[1].replace(/&amp;/g, "&").split("?")[0], origin + "/").href;
 				} catch (_) {}
 			}
 		}
 		const cleanDoi = String(doi || "").trim();
 		if (cleanDoi) {
-			return `https://onlinelibrary.wiley.com/doi/suppl/${cleanDoi}`;
+			return `${origin}/doi/suppl/${cleanDoi}`;
 		}
 		const mUrl = String(baseUrl || "").match(/onlinelibrary\.wiley\.com\/doi\/(?:(?:abs|full|epdf|pdf|pdfdirect)\/)?(10\.[^?#]+)/i);
 		if (mUrl && mUrl[1]) {
-			return `https://onlinelibrary.wiley.com/doi/suppl/${mUrl[1]}`;
+			return `${origin}/doi/suppl/${mUrl[1]}`;
+		}
+		return null;
+	}
+
+	function extractElsevierPii(url) {
+		const s = String(url || "");
+		if (!/(?:elsevier\.com|sciencedirect\.com|cell\.com)/i.test(s)) return null;
+		const m = s.match(/(?:\/pii\/|\/(?:abstract|fulltext)\/)([SB][0-9A-Z()-]{15,24})/i);
+		if (!m || !m[1]) return null;
+		const normalized = m[1].replace(/[^0-9A-Z]/gi, "").toUpperCase();
+		return normalized.length >= 16 ? normalized : null;
+	}
+
+	function buildNatureCdnUrl(doi, url) {
+		const src = String(doi || "") + " " + String(url || "");
+		const m = src.match(/s(\d{5})-(\d{3})-(\d{4,6})-([a-z0-9])/i);
+		if (!m) return null;
+		const journal = m[1];
+		const yr3 = m[2];
+		const year = yr3.startsWith("0") ? ("20" + yr3.slice(1)) : ("2" + yr3);
+		const num = String(parseInt(m[3], 10));
+		const fullId = `s${journal}-${yr3}-${m[3]}-${m[4].toLowerCase()}`;
+		return `https://static-content.springer.com/esm/art%3A10.1038%2F${fullId}/MediaObjects/${journal}_${year}_${num}_MOESM1_ESM.pdf`;
+	}
+
+	async function probeDirectUrl(url, expectedExt, batchCtx) {
+		if (batchCtx?.cancelled) return null;
+		let cancelReq = null;
+		try {
+			const resp = await Zotero.HTTP.request("HEAD", url, {
+				timeout: 15000,
+				successCodes: false,
+				cancellerReceiver: (fn) => {
+					cancelReq = fn;
+					batchCtx?.activeCancellers.add(fn);
+				}
+			});
+			if (resp.status >= 200 && resp.status < 300) {
+				const ct = String(resp.getResponseHeader?.("Content-Type") || "").toLowerCase();
+				if (!ct.includes("text/html")) {
+					return { url, ext: expectedExt, label: "Direct CDN" };
+				}
+			}
+		} catch (_) {
+		} finally {
+			if (cancelReq) batchCtx?.activeCancellers.delete(cancelReq);
 		}
 		return null;
 	}
@@ -1289,12 +1376,21 @@ Zotero.SIAutoAttach = (function () {
 		const jobDir = PathUtils.join(getCacheDir(), `fetch_${item.id}_${Date.now()}`);
 		await IOUtils.makeDirectory(jobDir, { ignoreExisting: true });
 		try {
-			const dl = await downloadBinaryWithStallGuard(target.url, referrerUrl, {
-				stallMs: 25000,
-				maxTotalMs: 180000,
+			let dl = await downloadBinaryWithStallGuard(target.url, referrerUrl, {
+				stallMs: 30000,
+				maxTotalMs: 240000,
 				onProgress,
 				batchCtx
 			});
+			if (!batchCtx?.cancelled && (!dl.bytes || dl.status < 200 || dl.status >= 400) && (dl.reason === "stalled" || dl.reason === "error")) {
+				await Zotero.Promise.delay(800);
+				dl = await downloadBinaryWithStallGuard(target.url, referrerUrl, {
+					stallMs: 30000,
+					maxTotalMs: 240000,
+					onProgress,
+					batchCtx
+				});
+			}
 			if (batchCtx?.cancelled) return false;
 
 			const u8 = dl.bytes;
@@ -1432,6 +1528,22 @@ Zotero.SIAutoAttach = (function () {
 					candidates = extractSiCandidatesFromHtml(snap.html, pageUrl);
 				}
 
+				// Fast path for Elsevier / Cell Press / Joule / ScienceDirect via public ars.els-cdn.com PII CDN
+				if (!candidates.length && !batchCtx.cancelled) {
+					const pii = extractElsevierPii(pageUrl) || extractElsevierPii(itemUrl);
+					if (pii) {
+						const allowWord = !!getPref("convertDocxToPdf");
+						const exts = allowWord ? ["pdf", "docx", "doc"] : ["pdf"];
+						for (const ext of exts) {
+							const probe = await probeDirectUrl(`https://ars.els-cdn.com/content/image/1-s2.0-${pii}-mmc1.${ext}`, ext, batchCtx);
+							if (probe) {
+								candidates = [probe];
+								break;
+							}
+						}
+					}
+				}
+
 				const isWiley = /onlinelibrary\.wiley\.com/i.test(pageUrl) || /^10\.1002\//i.test(doi);
 
 				if (!candidates.length && isWiley && !batchCtx.cancelled) {
@@ -1472,6 +1584,15 @@ Zotero.SIAutoAttach = (function () {
 								}
 							}
 						}
+					}
+				}
+
+				// Fallback for Nature / Nature Portfolio articles when www.nature.com HTML timed out
+				if (!candidates.length && !batchCtx.cancelled && (/nature\.com/i.test(pageUrl) || /^10\.1038\//i.test(doi))) {
+					const natCdn = buildNatureCdnUrl(doi, pageUrl);
+					if (natCdn) {
+						const probe = await probeDirectUrl(natCdn, "pdf", batchCtx);
+						if (probe) candidates = [probe];
 					}
 				}
 
