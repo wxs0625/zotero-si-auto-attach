@@ -74,6 +74,9 @@ Zotero.SIAutoAttach = (function () {
 	const _readerDocCleanups = new Map();
 	let _readerToolbarListenerRegistered = false;
 	let _lastVersionPopupHiddenAt = 0;
+	let _activeBatch = null;
+	let _viewerLockChain = Promise.resolve();
+	let _wordConvertLockChain = Promise.resolve();
 
 	function getPref(key) {
 		const val = Zotero.Prefs.get(PREF_PREFIX + key);
@@ -158,6 +161,17 @@ Zotero.SIAutoAttach = (function () {
 				await IOUtils.writeUTF8(targetPath, content);
 			}
 		}
+		// Clean up stale temporary fetch/job directories from interrupted runs
+		try {
+			const cacheDir = getCacheDir();
+			const entries = await IOUtils.getChildren(cacheDir);
+			for (const entry of entries) {
+				const baseName = PathUtils.filename(entry);
+				if (/^(?:fetch|job)_\d+_\d+$/.test(baseName)) {
+					try { await IOUtils.remove(entry, { recursive: true, ignoreAbsent: true }); } catch (_) {}
+				}
+			}
+		} catch (_) {}
 		// Clean up legacy external node server script if present
 		const oldSrv = PathUtils.join(runtimeDir, "si-docx2pdf-server.js");
 		try {
@@ -202,18 +216,18 @@ Zotero.SIAutoAttach = (function () {
 				if (referer) {
 					const preProc = await Subprocess.call({
 						command: curlExe,
-						arguments: ["-sL", "-c", cookieFile, "-b", cookieFile, "-A", ua, referer, "-o", "NUL"]
+						arguments: ["-sL", "--connect-timeout", "10", "--max-time", "20", "-c", cookieFile, "-b", cookieFile, "-A", ua, referer, "-o", "NUL"]
 					});
-					await preProc.wait();
+					await waitSubprocessWithTimeout(preProc, 22000);
 				}
-				const args = ["-sL", "-c", cookieFile, "-b", cookieFile, "-A", ua];
+				const args = ["-sL", "--connect-timeout", "10", "--max-time", "45", "-c", cookieFile, "-b", cookieFile, "-A", ua];
 				if (referer) args.push("-e", referer);
 				args.push(targetUrl, "-o", outFile);
 				const dlProc = await Subprocess.call({
 					command: curlExe,
 					arguments: args
 				});
-				await dlProc.wait();
+				await waitSubprocessWithTimeout(dlProc, 50000);
 			} catch (e) {
 				Zotero.debug("SIAutoAttach curl download failed: " + e);
 			} finally {
@@ -243,33 +257,58 @@ Zotero.SIAutoAttach = (function () {
 		throw new Error("Could not download Word file directly");
 	}
 
+	async function waitSubprocessWithTimeout(proc, timeoutMs) {
+		let timer = null;
+		try {
+			await Promise.race([
+				proc.wait(),
+				new Promise((_, reject) => {
+					timer = setTimeout(() => {
+						try { proc.kill(); } catch (_) {}
+						reject(new Error("Subprocess timed out after " + timeoutMs + "ms"));
+					}, timeoutMs);
+				})
+			]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+
+	function runWithWordConvertLock(fn) {
+		const next = _wordConvertLockChain.then(fn, fn);
+		_wordConvertLockChain = next.catch(() => {});
+		return next;
+	}
+
 	async function runPsDocxToPdf(srcPath, dstPath) {
-		await extractBundledResources();
-		const { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
-		const proc = await Subprocess.call({
-			command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
-			arguments: [
-				"-NoProfile",
-				"-NonInteractive",
-				"-WindowStyle",
-				"Hidden",
-				"-ExecutionPolicy",
-				"Bypass",
-				"-File",
-				getPsScriptPath(),
-				srcPath,
-				dstPath
-			]
+		return await runWithWordConvertLock(async () => {
+			await extractBundledResources();
+			const { Subprocess } = ChromeUtils.importESModule("resource://gre/modules/Subprocess.sys.mjs");
+			const proc = await Subprocess.call({
+				command: "C:\\Windows\\System32\\WindowsPowerShell\\v1.0\\powershell.exe",
+				arguments: [
+					"-NoProfile",
+					"-NonInteractive",
+					"-WindowStyle",
+					"Hidden",
+					"-ExecutionPolicy",
+					"Bypass",
+					"-File",
+					getPsScriptPath(),
+					srcPath,
+					dstPath
+				]
+			});
+			await waitSubprocessWithTimeout(proc, 45000);
+			if (!(await IOUtils.exists(dstPath))) {
+				throw new Error("PDF output not generated");
+			}
+			const stat = await IOUtils.stat(dstPath);
+			if (!stat || stat.size < 500) {
+				throw new Error("PDF output empty");
+			}
+			return dstPath;
 		});
-		await proc.wait();
-		if (!(await IOUtils.exists(dstPath))) {
-			throw new Error("PDF output not generated");
-		}
-		const stat = await IOUtils.stat(dstPath);
-		if (!stat || stat.size < 500) {
-			throw new Error("PDF output empty");
-		}
-		return dstPath;
 	}
 
 	async function ensureDownloaded(targetUrl, referer, extHint) {
@@ -836,7 +875,28 @@ Zotero.SIAutoAttach = (function () {
 		}
 	}
 
-	async function fetchHtmlViaHiddenBrowser(url, { maxWaitMs = 9000 } = {}) {
+	function runWithViewerLock(fn) {
+		const next = _viewerLockChain.then(fn, fn);
+		_viewerLockChain = next.catch(() => {});
+		return next;
+	}
+
+	async function withHardTimeout(promise, timeoutMs, label) {
+		let timer = null;
+		try {
+			return await Promise.race([
+				promise,
+				new Promise((_, reject) => {
+					timer = setTimeout(() => reject(new Error(`${label || "Operation"} timed out (${timeoutMs}ms)`)), timeoutMs);
+				})
+			]);
+		} finally {
+			if (timer) clearTimeout(timer);
+		}
+	}
+
+	async function fetchHtmlViaHiddenBrowser(url, { maxWaitMs = 9000, batchCtx = null } = {}) {
+		if (batchCtx?.cancelled) return null;
 		let HiddenBrowser;
 		try {
 			HiddenBrowser = ChromeUtils.importESModule("chrome://zotero/content/HiddenBrowser.mjs").HiddenBrowser;
@@ -853,15 +913,17 @@ Zotero.SIAutoAttach = (function () {
 			customUserAgent: getPlainFirefoxUA()
 		});
 		try {
-			await browser._createdPromise;
-			const loaded = await browser.load(url);
-			if (!loaded) return null;
+			await withHardTimeout(browser._createdPromise, 5000, "HiddenBrowser init");
+			if (batchCtx?.cancelled) return null;
+			const loaded = await withHardTimeout(browser.load(url), 7000, "HiddenBrowser load");
+			if (!loaded || batchCtx?.cancelled) return null;
 
 			const deadline = Date.now() + maxWaitMs;
-			while (Date.now() < deadline) {
+			while (Date.now() < deadline && !batchCtx?.cancelled) {
 				await Zotero.Promise.delay(700);
+				if (batchCtx?.cancelled) break;
 				try {
-					const data = await browser.getPageData(["documentHTML", "channelInfo"], { timeout: 5000 });
+					const data = await browser.getPageData(["documentHTML", "channelInfo"], { timeout: 3500 });
 					const html = String(data?.documentHTML || "");
 					const status = data?.channelInfo?.responseStatus || 200;
 					const curSpec = browser.currentURI?.spec || url;
@@ -878,91 +940,109 @@ Zotero.SIAutoAttach = (function () {
 		return null;
 	}
 
-	async function fetchHtmlViaViewer(url, { timeoutMs = 90000 } = {}) {
-		if (typeof Zotero.openInViewer !== "function") return null;
+	async function fetchHtmlViaViewer(url, { timeoutMs = 90000, batchCtx = null } = {}) {
+		if (typeof Zotero.openInViewer !== "function" || batchCtx?.cancelled) return null;
 
-		const customUserAgent = getPlainFirefoxUA();
-		let win = null;
-		let wmListener = null;
-		let closedByUser = false;
-		let trackedXulWin = null;
+		return await runWithViewerLock(async () => {
+			if (batchCtx?.cancelled) return null;
+			const host = getHostSafe(url);
+			if (batchCtx && host && batchCtx.viewerCancelledHosts.has(host)) return null;
 
-		try {
-			wmListener = {
-				onOpenWindow(xulWin) {
-					if (!trackedXulWin) trackedXulWin = xulWin;
-				},
-				onCloseWindow(xulWin) {
-					if (trackedXulWin && xulWin === trackedXulWin) {
-						closedByUser = true;
-					}
-				}
-			};
-			Services.wm.addListener(wmListener);
+			const customUserAgent = getPlainFirefoxUA();
+			let win = null;
+			let wmListener = null;
+			let closedByUser = false;
+			let trackedXulWin = null;
 
-			await new Promise((resolve) => {
-				win = Zotero.openInViewer(url, { customUserAgent });
-				win.addEventListener("load", resolve, { once: true });
-			});
-
-			const browser = win.document.querySelector("browser");
-			try { Zotero.Utilities.Internal.activate(win); } catch (_) { try { win.focus(); } catch (__) {} }
-			if (!browser) return null;
-
-			const deadline = Date.now() + timeoutMs;
-			let stableCleanCount = 0;
-			while (Date.now() < deadline && !closedByUser && !win.closed) {
-				await Zotero.Promise.delay(600);
-				if (closedByUser || win.closed) break;
-				try {
-					const curSpec = browser.currentURI?.spec || "";
-					if (!curSpec || curSpec.startsWith("about:") || curSpec.startsWith("chrome:")) {
-						stableCleanCount = 0;
-						continue;
-					}
-					const actor = browser.browsingContext?.currentWindowGlobal?.getActor("PageData");
-					if (!actor) {
-						stableCleanCount = 0;
-						continue;
-					}
-					const html = String(await actor.sendQuery("documentHTML") || "");
-					let status = 200;
-					try {
-						const ci = await actor.sendQuery("channelInfo");
-						if (ci && typeof ci.responseStatus === "number") status = ci.responseStatus;
-					} catch (_) {}
-
-					if (html.length > 400 && !isChallengeHtml(html, status)) {
-						stableCleanCount += 1;
-						if (stableCleanCount >= 2) {
-							return { url: curSpec, html };
+			try {
+				wmListener = {
+					onOpenWindow(xulWin) {
+						if (!trackedXulWin) trackedXulWin = xulWin;
+					},
+					onCloseWindow(xulWin) {
+						if (trackedXulWin && xulWin === trackedXulWin) {
+							closedByUser = true;
 						}
-					} else {
+					}
+				};
+				Services.wm.addListener(wmListener);
+
+				win = Zotero.openInViewer(url, { customUserAgent });
+				if (win && win.document?.readyState !== "complete") {
+					await withHardTimeout(
+						new Promise((resolve) => win.addEventListener("load", resolve, { once: true })),
+						10000,
+						"Viewer window load"
+					);
+				}
+				if (!win || win.closed || batchCtx?.cancelled) return null;
+
+				const browser = win.document.querySelector("browser");
+				try { Zotero.Utilities.Internal.activate(win); } catch (_) { try { win.focus(); } catch (__) {} }
+				if (!browser) return null;
+
+				const deadline = Date.now() + timeoutMs;
+				let stableCleanCount = 0;
+				while (Date.now() < deadline && !closedByUser && !win.closed && !batchCtx?.cancelled) {
+					await Zotero.Promise.delay(600);
+					if (closedByUser || win.closed || batchCtx?.cancelled) break;
+					try {
+						const curSpec = browser.currentURI?.spec || "";
+						if (!curSpec || curSpec.startsWith("about:") || curSpec.startsWith("chrome:")) {
+							stableCleanCount = 0;
+							continue;
+						}
+						const actor = browser.browsingContext?.currentWindowGlobal?.getActor("PageData");
+						if (!actor) {
+							stableCleanCount = 0;
+							continue;
+						}
+						const html = String(await withHardTimeout(actor.sendQuery("documentHTML"), 4000, "Viewer documentHTML") || "");
+						let status = 200;
+						try {
+							const ci = await withHardTimeout(actor.sendQuery("channelInfo"), 2500, "Viewer channelInfo");
+							if (ci && typeof ci.responseStatus === "number") status = ci.responseStatus;
+						} catch (_) {}
+
+						if (html.length > 400 && !isChallengeHtml(html, status)) {
+							stableCleanCount += 1;
+							if (stableCleanCount >= 2) {
+								if (batchCtx && host) batchCtx.viewerClearedHosts.add(host);
+								return { url: curSpec, html };
+							}
+						} else {
+							stableCleanCount = 0;
+						}
+					} catch (_) {
 						stableCleanCount = 0;
 					}
-				} catch (_) {
-					stableCleanCount = 0;
+				}
+				if (closedByUser && batchCtx && host) {
+					batchCtx.viewerCancelledHosts.add(host);
+				}
+			} catch (e) {
+				Zotero.debug("SIAutoAttach Viewer load failed: " + e);
+			} finally {
+				if (wmListener) {
+					try { Services.wm.removeListener(wmListener); } catch (_) {}
+				}
+				if (win && !win.closed) {
+					try { win.close(); } catch (_) {}
 				}
 			}
-		} catch (e) {
-			Zotero.debug("SIAutoAttach Viewer load failed: " + e);
-		} finally {
-			if (wmListener) {
-				try { Services.wm.removeListener(wmListener); } catch (_) {}
-			}
-			if (win && !win.closed) {
-				try { win.close(); } catch (_) {}
-			}
-		}
-		return null;
+			return null;
+		});
 	}
 
-	async function fetchHtmlForItem(url, { allowViewer = true, xhr = false, referer = "", onNeedViewer = null } = {}) {
+	async function fetchHtmlForItem(url, { allowViewer = true, xhr = false, referer = "", onNeedViewer = null, batchCtx = null } = {}) {
+		if (batchCtx?.cancelled) return null;
 		const host = getHostSafe(url);
 		if (host) {
 			try { Zotero.VersionHeader?.registerPlainUAHost?.(host); } catch (_) {}
 		}
 
+		let sawChallenge = false;
+		let cancelReq = null;
 		try {
 			const headers = {
 				"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
@@ -970,23 +1050,45 @@ Zotero.SIAutoAttach = (function () {
 			if (xhr) headers["X-Requested-With"] = "XMLHttpRequest";
 			if (referer) headers["Referer"] = referer;
 			const resp = await Zotero.HTTP.request("GET", url, {
-				timeout: 20000,
+				timeout: 18000,
 				successCodes: false,
-				headers
+				headers,
+				cancellerReceiver: (fn) => {
+					cancelReq = fn;
+					batchCtx?.activeCancellers.add(fn);
+				}
 			});
 			const finalUrl = resp.responseURL || url;
 			const html = String(resp.responseText || "");
 			if (resp.status >= 200 && resp.status < 400 && html && !isChallengeHtml(html, resp.status)) {
 				return { url: finalUrl, html };
 			}
-		} catch (e) {}
+			if (isChallengeHtml(html, resp.status) || resp.status === 403 || resp.status === 503) {
+				sawChallenge = true;
+			} else {
+				return null;
+			}
+		} catch (e) {
+			return null;
+		} finally {
+			if (cancelReq) batchCtx?.activeCancellers.delete(cancelReq);
+		}
 
-		const hiddenPage = await fetchHtmlViaHiddenBrowser(url, { maxWaitMs: 9000 });
+		if (!sawChallenge || batchCtx?.cancelled) return null;
+
+		const hiddenPage = await fetchHtmlViaHiddenBrowser(url, { maxWaitMs: 8000, batchCtx });
 		if (hiddenPage) return hiddenPage;
 
-		if (allowViewer) {
+		if (allowViewer && !batchCtx?.cancelled) {
+			if (batchCtx && host && (batchCtx.viewerCancelledHosts.has(host) || batchCtx.viewerPromptedHosts.has(host))) {
+				if (batchCtx.viewerClearedHosts.has(host)) {
+					return await fetchHtmlForItem(url, { allowViewer: false, xhr, referer, batchCtx });
+				}
+				return null;
+			}
+			if (batchCtx && host) batchCtx.viewerPromptedHosts.add(host);
 			try { onNeedViewer?.(); } catch (_) {}
-			const viewerPage = await fetchHtmlViaViewer(url);
+			const viewerPage = await fetchHtmlViaViewer(url, { batchCtx });
 			if (viewerPage) return viewerPage;
 		}
 		return null;
@@ -999,6 +1101,8 @@ Zotero.SIAutoAttach = (function () {
 				if (!att || att.deleted || !att.isSnapshotAttachment?.()) continue;
 				const fp = await att.getFilePathAsync();
 				if (!fp || !(await IOUtils.exists(fp))) continue;
+				const stat = await IOUtils.stat(fp);
+				if (!stat || stat.size < 200 || stat.size > 15 * 1024 * 1024) continue;
 				const html = await IOUtils.readUTF8(fp);
 				if (html && html.length > 200) {
 					return { html, url: String(att.getField("url") || item.getField("url") || "").trim() };
@@ -1009,7 +1113,6 @@ Zotero.SIAutoAttach = (function () {
 	}
 
 	function extractSiCandidatesFromHtml(html, baseUrl) {
-		const doc = new DOMParser().parseFromString(html, "text/html");
 		const excludeNonSi = !!getPref("excludeNonSi");
 		const allowWord = !!getPref("convertDocxToPdf");
 		const excludeRe = /article\s+plus\s+supplement|peer\s+review|reporting\s+summary|editorial\s+policy|description\s+of\s+additional\s+supplementary|standardized\s+data\s+reporting|checklist|transparent\s+peer|source\s+data|graphical\s+abstract|highlights/i;
@@ -1022,7 +1125,7 @@ Zotero.SIAutoAttach = (function () {
 			try {
 				abs = new URL(rawHref.replace(/&amp;/g, "&").trim(), baseUrl).href;
 			} catch (e) { return; }
-			if (excludeNonSi && excludeRe.test(label + " " + abs)) return;
+			if (excludeNonSi && excludeRe.test((label || "") + " " + abs)) return;
 
 			let ext = null;
 			if (/\.pdf(?:[?#&]|$)|\/article-supplement\/\d+\/pdf\/|[?&]file=[^&]+\.pdf(?:&|$)/i.test(abs)) ext = "pdf";
@@ -1032,31 +1135,23 @@ Zotero.SIAutoAttach = (function () {
 			if ((ext === "docx" || ext === "doc") && !allowWord) return;
 			if (seen.has(abs)) return;
 			seen.add(abs);
-			found.push({ url: abs, ext, label });
+			found.push({ url: abs, ext, label: label || "" });
 		};
 
-		const selectors = [
-			'a[href*="/action/downloadSupplement"]',
-			'.dataSuppLink a[href]',
-			'a[href*="/article-supplement/"]',
-			'a[href*="/doi/suppl/"]',
-			'a[href*="/suppl_file/"]',
-			'a[data-test="supp-info-link"][href]',
-			'a[href*="MOESM"][href]',
-			'.e-component a.download-link[href]',
-			'a[href*="ars.els-cdn.com"][href*="mmc"][href]',
-			'.list__item-link[href]'
+		// Fast regex pass FIRST (<5ms even on 5MB Snapshot HTMLs without freezing the UI thread)
+		const fastPatterns = [
+			/(?:href\s*=\s*["']?)(\/action\/downloadSupplement\?[^"'\s<>]+|https?:\/\/[^"'\s<>]+\/action\/downloadSupplement\?[^"'\s<>]+|\/doi\/suppl\/[^"'\s<>]+\/suppl_file\/[^"'\s<>]+)/gi,
+			/(?:href\s*=\s*["']?)((?:https?:\/\/[^"'\s<>]+)?\/article-supplement\/\d+\/(?:pdf|docx?)\/[^"'\s<>]+)/gi,
+			/(?:href\s*=\s*["']?)(https?:\/\/static-content\.springer\.com\/esm\/[^"'\s<>]+MOESM[^"'\s<>]+)/gi,
+			/(?:href\s*=\s*["']?)((?:https?:\/\/[^"'\s<>]+)?\/doi\/suppl\/[^"'\s<>]+\.(?:pdf|docx?)(?:[?#][^"'\s<>]*)?)/gi,
+			/(?:href\s*=\s*["']?)(https?:\/\/[^"'\s<>]*rsc\.org\/suppdata\/[^"'\s<>]+)/gi,
+			/(?:href\s*=\s*["']?)(https?:\/\/ars\.els-cdn\.com\/content\/image\/[^"'\s<>]*mmc\d+\.(?:pdf|docx?)[^"'\s<>]*)/gi
 		];
-		for (const a of doc.querySelectorAll(selectors.join(", "))) {
-			const txt = (a.textContent || "") + " " + (a.parentElement?.textContent || "").slice(0, 180);
-			add(a.getAttribute("href") || a.href, txt);
-		}
-
-		if (!found.length) {
-			const wileyRegex = /(?:href\s*=\s*["']?)(\/action\/downloadSupplement\?[^"'\s<>]+|https?:\/\/[^"'\s<>]+\/action\/downloadSupplement\?[^"'\s<>]+|\/doi\/suppl\/[^"'\s<>]+\/suppl_file\/[^"'\s<>]+)/gi;
-			let wm;
-			while ((wm = wileyRegex.exec(html)) !== null) {
-				add(wm[1], "");
+		for (const re of fastPatterns) {
+			let m;
+			while ((m = re.exec(html)) !== null) {
+				const ctxSlice = html.slice(Math.max(0, m.index - 80), m.index + m[0].length + 220).replace(/<[^>]+>/g, " ");
+				add(m[1], ctxSlice);
 			}
 		}
 
@@ -1064,7 +1159,28 @@ Zotero.SIAutoAttach = (function () {
 			const eidRegex = /1-s2\.0-[A-Z0-9]+-mmc\d+\.(?:pdf|docx?)/gi;
 			let m;
 			while ((m = eidRegex.exec(html)) !== null) {
-				add("https://ars.els-cdn.com/content/image/" + m[0], m[0]);
+				const ctxSlice = html.slice(Math.max(0, m.index - 80), m.index + m[0].length + 220).replace(/<[^>]+>/g, " ");
+				add("https://ars.els-cdn.com/content/image/" + m[0], ctxSlice);
+			}
+		}
+
+		if (!found.length && html.length <= 1500000) {
+			const doc = new DOMParser().parseFromString(html, "text/html");
+			const selectors = [
+				'a[href*="/action/downloadSupplement"]',
+				'.dataSuppLink a[href]',
+				'a[href*="/article-supplement/"]',
+				'a[href*="/doi/suppl/"]',
+				'a[href*="/suppl_file/"]',
+				'a[data-test="supp-info-link"][href]',
+				'a[href*="MOESM"][href]',
+				'.e-component a.download-link[href]',
+				'a[href*="ars.els-cdn.com"][href*="mmc"][href]',
+				'.list__item-link[href]'
+			];
+			for (const a of doc.querySelectorAll(selectors.join(", "))) {
+				const txt = (a.textContent || "") + " " + (a.parentElement?.textContent || "").slice(0, 180);
+				add(a.getAttribute("href") || a.href, txt);
 			}
 		}
 
@@ -1095,15 +1211,12 @@ Zotero.SIAutoAttach = (function () {
 
 	function detectBinarySiKind(bytes, extHint) {
 		if (!bytes || bytes.byteLength < 8) return null;
-		// %PDF-
 		if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d) {
 			return "pdf";
 		}
-		// PK (docx zip)
 		if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
 			return "docx";
 		}
-		// OLE compound doc
 		if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
 			return "doc";
 		}
@@ -1114,7 +1227,60 @@ Zotero.SIAutoAttach = (function () {
 		return extHint || null;
 	}
 
-	async function downloadAndAttachSi(item, target, referrerUrl) {
+	async function downloadBinaryWithStallGuard(url, referrerUrl, { stallMs = 25000, maxTotalMs = 180000, onProgress = null, batchCtx = null } = {}) {
+		if (batchCtx?.cancelled) return { status: 0, bytes: null, reason: "cancelled" };
+
+		let cancelFn = null;
+		let stallTimer = null;
+		let lastLoaded = -1;
+		let stalled = false;
+
+		const armStallTimer = () => {
+			if (stallTimer) clearTimeout(stallTimer);
+			stallTimer = setTimeout(() => {
+				stalled = true;
+				try { cancelFn?.(); } catch (_) {}
+			}, stallMs);
+		};
+
+		try {
+			armStallTimer();
+			const xhr = await Zotero.HTTP.request("GET", url, {
+				responseType: "arraybuffer",
+				timeout: maxTotalMs,
+				successCodes: false,
+				headers: {
+					"Accept": "application/pdf,application/octet-stream,*/*;q=0.8",
+					"Referer": referrerUrl || url
+				},
+				cancellerReceiver: (fn) => {
+					cancelFn = fn;
+					batchCtx?.activeCancellers.add(fn);
+				},
+				requestObserver: (req) => {
+					try {
+						req.addEventListener("progress", (ev) => {
+							if (ev.loaded > lastLoaded) {
+								lastLoaded = ev.loaded;
+								armStallTimer();
+								try { onProgress?.(ev.loaded, ev.lengthComputable ? ev.total : 0); } catch (_) {}
+							}
+						});
+					} catch (_) {}
+				}
+			});
+			const u8 = xhr.response ? new Uint8Array(xhr.response) : null;
+			return { status: xhr.status || 0, bytes: u8, reason: "ok" };
+		} catch (e) {
+			return { status: 0, bytes: null, reason: stalled ? "stalled" : "error", error: e };
+		} finally {
+			if (stallTimer) clearTimeout(stallTimer);
+			if (cancelFn) batchCtx?.activeCancellers.delete(cancelFn);
+		}
+	}
+
+	async function downloadAndAttachSi(item, target, referrerUrl, { onProgress = null, batchCtx = null } = {}) {
+		if (batchCtx?.cancelled) return false;
 		const host = getHostSafe(target.url);
 		if (host) {
 			try { Zotero.VersionHeader?.registerPlainUAHost?.(host); } catch (_) {}
@@ -1123,33 +1289,22 @@ Zotero.SIAutoAttach = (function () {
 		const jobDir = PathUtils.join(getCacheDir(), `fetch_${item.id}_${Date.now()}`);
 		await IOUtils.makeDirectory(jobDir, { ignoreExisting: true });
 		try {
-			let bytes = null;
-			let kind = null;
-			try {
-				const xhr = await Zotero.HTTP.request("GET", target.url, {
-					responseType: "arraybuffer",
-					timeout: 45000,
-					successCodes: false,
-					headers: {
-						"Accept": "application/pdf,application/octet-stream,*/*;q=0.8",
-						"Referer": referrerUrl || target.url
-					}
-				});
-				if (xhr.status >= 200 && xhr.status < 400 && xhr.response) {
-					const u8 = new Uint8Array(xhr.response);
-					const detected = u8.byteLength >= 500 ? detectBinarySiKind(u8, target.ext) : null;
-					if (detected) {
-						bytes = u8;
-						kind = detected;
-					}
-				}
-			} catch (e) {
-				Zotero.debug("SIAutoAttach direct binary download failed: " + e);
-			}
+			const dl = await downloadBinaryWithStallGuard(target.url, referrerUrl, {
+				stallMs: 25000,
+				maxTotalMs: 180000,
+				onProgress,
+				batchCtx
+			});
+			if (batchCtx?.cancelled) return false;
 
-			if (bytes && kind === "pdf") {
+			const u8 = dl.bytes;
+			const kind = (dl.status >= 200 && dl.status < 400 && u8 && u8.byteLength >= 500)
+				? detectBinarySiKind(u8, target.ext)
+				: null;
+
+			if (u8 && kind === "pdf") {
 				const pdfFile = PathUtils.join(jobDir, "Supporting Information PDF.pdf");
-				await IOUtils.write(pdfFile, bytes);
+				await IOUtils.write(pdfFile, u8);
 				await Zotero.Attachments.importFromFile({
 					file: pdfFile,
 					parentItemID: item.id,
@@ -1160,9 +1315,9 @@ Zotero.SIAutoAttach = (function () {
 				return true;
 			}
 
-			if (bytes && (kind === "docx" || kind === "doc")) {
+			if (u8 && (kind === "docx" || kind === "doc")) {
 				const srcFile = PathUtils.join(jobDir, `Supporting Information.${kind}`);
-				await IOUtils.write(srcFile, bytes);
+				await IOUtils.write(srcFile, u8);
 				if (getPref("convertDocxToPdf")) {
 					const outPdf = PathUtils.join(jobDir, "Supporting Information PDF.pdf");
 					try {
@@ -1190,77 +1345,67 @@ Zotero.SIAutoAttach = (function () {
 				return true;
 			}
 
-			// Fallback to Zotero BrowserRequest.downloadPDF for PDF URLs
-			if (target.ext === "pdf" && Zotero.BrowserRequest?.downloadPDF) {
-				const pdfFile = PathUtils.join(jobDir, "Supporting Information PDF.pdf");
-				try {
-					await Zotero.BrowserRequest.downloadPDF(target.url, pdfFile, { shouldDisplayCaptcha: false });
-					if (await IOUtils.exists(pdfFile)) {
-						const head = await IOUtils.read(pdfFile, { maxBytes: 16 });
-						if (detectBinarySiKind(head, "pdf") === "pdf") {
-							await Zotero.Attachments.importFromFile({
-								file: pdfFile,
-								parentItemID: item.id,
-								libraryID: item.libraryID,
-								title: "Supporting Information PDF",
-								contentType: "application/pdf"
-							});
-							return true;
-						}
-					}
-				} catch (_) {}
-			}
-
-			// Last fallback: Zotero.Attachments.importFromURL
-			const att = await Zotero.Attachments.importFromURL({
-				url: target.url,
-				parentItemID: item.id,
-				libraryID: item.libraryID,
-				title: "Supporting Information PDF",
-				referrer: referrerUrl || target.url
-			});
-			if (att) {
-				const fp = await att.getFilePathAsync();
-				if (fp && await IOUtils.exists(fp)) {
-					const head = await IOUtils.read(fp, { maxBytes: 64 });
-					const detected = detectBinarySiKind(head, target.ext);
-					if (!detected) {
-						await att.eraseTx();
-						return false;
-					}
-				}
-				if ((target.ext === "docx" || target.ext === "doc") && getPref("convertDocxToPdf")) {
-					await convertDocxAttachment(att, true);
-				}
-				return true;
-			}
 			return false;
 		} finally {
 			try { await IOUtils.remove(jobDir, { recursive: true, ignoreAbsent: true }); } catch (_) {}
 		}
 	}
 
+	function cancelActiveBatch() {
+		if (!_activeBatch) return false;
+		_activeBatch.cancelled = true;
+		for (const fn of Array.from(_activeBatch.activeCancellers)) {
+			try { fn(); } catch (_) {}
+		}
+		_activeBatch.activeCancellers.clear();
+		return true;
+	}
+
 	async function fetchSiForExistingItems(items) {
+		if (_activeBatch) {
+			cancelActiveBatch();
+			return;
+		}
+
 		const icon = `${_ctx.rootURI}content/icons/favicon.svg`;
-		const pw = new Zotero.ProgressWindow({ closeOnClick: true });
+		const pw = new Zotero.ProgressWindow({ closeOnClick: false });
 		pw.changeHeadline("SI Auto-Attach 补抓支撑文献");
-		const prog = new pw.ItemProgress(icon, `正在处理 ${items.length} 篇文献...`);
+		const total = items.length;
+		const prog = new pw.ItemProgress(icon, `准备处理 ${total} 篇文献...`);
 		pw.show();
 
-		let added = 0;
-		let skipped = 0;
-		let failed = 0;
+		const batchCtx = {
+			cancelled: false,
+			activeCancellers: new Set(),
+			viewerPromptedHosts: new Set(),
+			viewerClearedHosts: new Set(),
+			viewerCancelledHosts: new Set(),
+			done: 0,
+			added: 0,
+			skipped: 0,
+			failed: 0,
+			activeNote: ""
+		};
+		_activeBatch = batchCtx;
 
-		for (let idx = 0; idx < items.length; idx++) {
-			const item = items[idx];
+		const refreshProgress = (note) => {
+			if (note !== undefined) batchCtx.activeNote = note;
+			const pct = total > 0 ? Math.min(99, Math.round((batchCtx.done / total) * 100)) : 0;
+			prog.setProgress(pct);
+			const detail = batchCtx.activeNote ? `｜${batchCtx.activeNote}` : "";
+			prog.setText(`进度 ${batchCtx.done}/${total}（新增 ${batchCtx.added} · 跳过 ${batchCtx.skipped} · 失败 ${batchCtx.failed}）${detail}`);
+		};
+
+		const processOne = async (item) => {
+			if (batchCtx.cancelled) return;
 			try {
 				const existingHasSi = item.getAttachments().some(id => {
 					const a = Zotero.Items.get(id);
 					return a && !a.deleted && /Supporting Information/i.test(a.getField("title") || "");
 				});
 				if (existingHasSi) {
-					skipped++;
-					continue;
+					batchCtx.skipped++;
+					return;
 				}
 
 				const itemUrl = String(item.getField("url") || "").trim();
@@ -1269,18 +1414,19 @@ Zotero.SIAutoAttach = (function () {
 					? itemUrl
 					: (doi ? `https://doi.org/${encodeURI(doi)}` : "");
 				if (!startUrl) {
-					failed++;
-					continue;
+					batchCtx.failed++;
+					return;
 				}
 
-				prog.setText(`正在补抓 (${idx + 1}/${items.length})：${String(item.getField("title") || "").slice(0, 32)}...`);
+				const shortTitle = String(item.getField("title") || "").slice(0, 22);
+				refreshProgress(`解析：${shortTitle}...`);
 				const onNeedViewer = () => {
-					prog.setText("检测到出版商安全验证，请在弹出窗口中点击完成验证（通过后自动关闭）...");
+					refreshProgress("检测到安全验证，请在弹窗点击通过（自动关闭）");
 				};
 
 				let pageUrl = startUrl;
 				let candidates = [];
-				let snap = await readLocalSnapshotHtml(item);
+				const snap = await readLocalSnapshotHtml(item);
 				if (snap) {
 					pageUrl = snap.url || startUrl;
 					candidates = extractSiCandidatesFromHtml(snap.html, pageUrl);
@@ -1288,23 +1434,21 @@ Zotero.SIAutoAttach = (function () {
 
 				const isWiley = /onlinelibrary\.wiley\.com/i.test(pageUrl) || /^10\.1002\//i.test(doi);
 
-				if (!candidates.length && isWiley) {
+				if (!candidates.length && isWiley && !batchCtx.cancelled) {
 					const supplUrl = extractWileySupplUrl(snap?.html || "", pageUrl, doi);
 					if (supplUrl) {
-						// Fast path: try fetching Wiley /doi/suppl/ silently first (works immediately if cf_clearance is cached)
-						let subPage = await fetchHtmlForItem(supplUrl, { allowViewer: false, xhr: true, referer: pageUrl });
+						const subPage = await fetchHtmlForItem(supplUrl, { allowViewer: false, xhr: true, referer: pageUrl, batchCtx });
 						if (subPage) {
 							candidates = extractSiCandidatesFromHtml(subPage.html, pageUrl);
 						}
-						// If blocked by Cloudflare, clear challenge on the article page via Zotero viewer, then fetch /doi/suppl/
-						if (!candidates.length) {
-							const articlePage = await fetchHtmlForItem(pageUrl, { allowViewer: true, onNeedViewer });
+						if (!candidates.length && !batchCtx.cancelled) {
+							const articlePage = await fetchHtmlForItem(pageUrl, { allowViewer: true, onNeedViewer, batchCtx });
 							if (articlePage) {
 								pageUrl = articlePage.url || pageUrl;
 								candidates = extractSiCandidatesFromHtml(articlePage.html, pageUrl);
-								if (!candidates.length) {
+								if (!candidates.length && !batchCtx.cancelled) {
 									const supplUrl2 = extractWileySupplUrl(articlePage.html, pageUrl, doi) || supplUrl;
-									const subPage2 = await fetchHtmlForItem(supplUrl2, { allowViewer: false, xhr: true, referer: pageUrl });
+									const subPage2 = await fetchHtmlForItem(supplUrl2, { allowViewer: false, xhr: true, referer: pageUrl, batchCtx });
 									if (subPage2) {
 										candidates = extractSiCandidatesFromHtml(subPage2.html, pageUrl);
 									}
@@ -1314,15 +1458,15 @@ Zotero.SIAutoAttach = (function () {
 					}
 				}
 
-				if (!candidates.length && !isWiley) {
-					const page = await fetchHtmlForItem(startUrl, { allowViewer: true, onNeedViewer });
+				if (!candidates.length && !isWiley && !batchCtx.cancelled) {
+					const page = await fetchHtmlForItem(startUrl, { allowViewer: true, onNeedViewer, batchCtx });
 					if (page) {
 						pageUrl = page.url || startUrl;
 						candidates = extractSiCandidatesFromHtml(page.html, pageUrl);
-						if (!candidates.length && /onlinelibrary\.wiley\.com/i.test(pageUrl)) {
+						if (!candidates.length && /onlinelibrary\.wiley\.com/i.test(pageUrl) && !batchCtx.cancelled) {
 							const supplUrl = extractWileySupplUrl(page.html, pageUrl, doi);
 							if (supplUrl) {
-								const subPage = await fetchHtmlForItem(supplUrl, { allowViewer: false, xhr: true, referer: pageUrl });
+								const subPage = await fetchHtmlForItem(supplUrl, { allowViewer: false, xhr: true, referer: pageUrl, batchCtx });
 								if (subPage) {
 									candidates = extractSiCandidatesFromHtml(subPage.html, pageUrl);
 								}
@@ -1331,24 +1475,65 @@ Zotero.SIAutoAttach = (function () {
 					}
 				}
 
-				if (!candidates.length) {
-					failed++;
-					continue;
+				if (!candidates.length || batchCtx.cancelled) {
+					if (!batchCtx.cancelled) batchCtx.failed++;
+					return;
 				}
 
-				prog.setText(`正在下载并挂载支撑文献 (${idx + 1}/${items.length})...`);
-				const ok = await downloadAndAttachSi(item, candidates[0], pageUrl);
-				if (ok) added++;
-				else failed++;
+				let lastUiUpdate = 0;
+				const ok = await downloadAndAttachSi(item, candidates[0], pageUrl, {
+					batchCtx,
+					onProgress: (loaded, totalBytes) => {
+						const now = Date.now();
+						if (now - lastUiUpdate < 600) return;
+						lastUiUpdate = now;
+						const mb = (loaded / (1024 * 1024)).toFixed(1);
+						if (totalBytes > 0) {
+							const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
+							const dlPct = Math.min(100, Math.round((loaded / totalBytes) * 100));
+							refreshProgress(`下载 ${shortTitle} ${dlPct}% (${mb}/${totMb}MB)`);
+						} else {
+							refreshProgress(`下载 ${shortTitle} (${mb}MB)`);
+						}
+					}
+				});
+				if (!batchCtx.cancelled) {
+					if (ok) batchCtx.added++;
+					else batchCtx.failed++;
+				}
 			} catch (e) {
 				Zotero.logError(e);
-				failed++;
+				if (!batchCtx.cancelled) batchCtx.failed++;
+			} finally {
+				batchCtx.done++;
+				refreshProgress();
 			}
-		}
+		};
 
-		prog.setProgress(100);
-		prog.setText(`完成：新增 ${added} · 已有跳过 ${skipped} · 未找到/需浏览器权限 ${failed}`);
-		pw.startCloseTimer(4500);
+		try {
+			const concurrency = Math.min(3, Math.max(1, items.length));
+			let cursor = 0;
+			const worker = async () => {
+				while (!batchCtx.cancelled) {
+					const myIdx = cursor++;
+					if (myIdx >= items.length) break;
+					await processOne(items[myIdx]);
+					await Zotero.Promise.delay(25);
+				}
+			};
+			await Promise.all(Array.from({ length: concurrency }, () => worker()));
+		} finally {
+			if (_activeBatch === batchCtx) {
+				_activeBatch = null;
+			}
+			prog.setProgress(100);
+			if (batchCtx.cancelled) {
+				prog.setText(`已取消：新增 ${batchCtx.added} · 跳过 ${batchCtx.skipped} · 未完成 ${total - batchCtx.added - batchCtx.skipped}`);
+			} else {
+				prog.setText(`完成：新增 ${batchCtx.added} · 已有跳过 ${batchCtx.skipped} · 未找到/超时 ${batchCtx.failed}`);
+			}
+			pw.startCloseTimer(5000);
+		}
 	}
 
 	async function convertSelectedWordSi(items) {
@@ -1387,6 +1572,11 @@ Zotero.SIAutoAttach = (function () {
 					l10nArgs: JSON.stringify({ reason: "" }),
 					icon: `${_ctx.rootURI}content/icons/favicon.svg`,
 					onShowing: (_event, context) => {
+						if (_activeBatch) {
+							context.setEnabled(true);
+							context.setL10nArgs(JSON.stringify({ reason: "（点击取消当前批量任务）" }));
+							return;
+						}
 						const parents = resolveParents(context.items || []);
 						const fetchable = parents.filter(canFetchItem);
 						let reason = "";
@@ -1397,6 +1587,10 @@ Zotero.SIAutoAttach = (function () {
 						context.setL10nArgs(JSON.stringify({ reason }));
 					},
 					onCommand: (_event, context) => {
+						if (_activeBatch) {
+							cancelActiveBatch();
+							return;
+						}
 						const parents = resolveParents(context.items || []).filter(canFetchItem);
 						if (parents.length) void fetchSiForExistingItems(parents);
 					}
@@ -1753,6 +1947,7 @@ Zotero.SIAutoAttach = (function () {
 		async onMainWindowUnload(_win) {},
 
 		async onShutdown(isAppShutdown) {
+			cancelActiveBatch();
 			await stopConverterServer();
 			if (isAppShutdown) return;
 
