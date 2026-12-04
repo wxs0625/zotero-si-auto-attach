@@ -14,6 +14,8 @@ siautoattach-pref-disable-snapshots =
     .label = Do not save webpage Snapshots when saving items (syncs with Zotero automaticSnapshots)
 siautoattach-pref-exclude-non-si =
     .label = Filter out non-SI files (Peer Review, Reporting Summary, videos/spreadsheets, ScienceDirect merged duplicate)
+siautoattach-pref-open-version-new-tab =
+    .label = Open switched PDF versions in a new tab by default (keeps current PDF open; Shift+click to replace)
 
 siautoattach-pref-word-title = Word (.docx / .doc) to PDF Conversion
 siautoattach-pref-convert-docx =

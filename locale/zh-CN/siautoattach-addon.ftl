@@ -14,6 +14,8 @@ siautoattach-pref-disable-snapshots =
     .label = 抓取文献时不保存网页 Snapshot（仅保留 PDF；同步 Zotero 常规设置）
 siautoattach-pref-exclude-non-si =
     .label = 自动过滤非支撑材料（跳过 Peer Review、Reporting Summary、视频/表格、ScienceDirect 合并重复文件）
+siautoattach-pref-open-version-new-tab =
+    .label = 切换 PDF 版本默认在新标签页打开（不关闭当前正文 PDF；按住 Shift 点击可替换当前页）
 
 siautoattach-pref-word-title = Word (.docx / .doc) 转 PDF
 siautoattach-pref-convert-docx =

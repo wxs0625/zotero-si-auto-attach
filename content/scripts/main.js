@@ -20,6 +20,7 @@ Zotero.SIAutoAttach = (function () {
 		includeSi: true,
 		disableSnapshots: true,
 		excludeNonSi: true,
+		openVersionInNewTab: true,
 		convertDocxToPdf: true,
 		redIconPreview: true,
 		converterPort: 23120,
@@ -54,6 +55,10 @@ Zotero.SIAutoAttach = (function () {
 	const _convertedSet = new Set();
 	const _downloadInflight = new Map();
 	const _convertInflight = new Map();
+	const VERSION_POPUP_ID = "siautoattach-version-switch-popup";
+	const _readerDocCleanups = new Map();
+	let _readerToolbarListenerRegistered = false;
+	let _lastVersionPopupHiddenAt = 0;
 
 	function getPref(key) {
 		const val = Zotero.Prefs.get(PREF_PREFIX + key);
@@ -1023,6 +1028,235 @@ Zotero.SIAutoAttach = (function () {
 		} catch (e) {}
 	}
 
+	async function getReadableSiblingAttachments(reader) {
+		const currentItem = reader?._item || (reader?.itemID ? await Zotero.Items.getAsync(reader.itemID) : null);
+		const parentItem = currentItem?.parentItem;
+		if (!parentItem) return { currentItem, attachments: [] };
+
+		const attIDs = parentItem.getAttachments(false) || [];
+		const attachments = [];
+		for (const id of attIDs) {
+			const att = await Zotero.Items.getAsync(id);
+			if (!att || att.deleted) continue;
+			const isSupported = !!(
+				att.isPDFAttachment?.()
+				|| att.isSnapshotAttachment?.()
+				|| att.isEPUBAttachment?.()
+			);
+			if (isSupported && await att.fileExists()) {
+				attachments.push(att);
+			}
+		}
+		return { currentItem, attachments };
+	}
+
+	async function openAttachmentVersion(att, currentItem, reader, win, replaceCurrent) {
+		if (!att || att.id === currentItem?.id) return;
+		const mainWin = (win && win.Zotero_Tabs) ? win : Zotero.getMainWindow();
+		const tabs = mainWin?.Zotero_Tabs;
+
+		if (replaceCurrent && tabs) {
+			const curTabID = reader?.tabID || tabs.selectedID;
+			const curIndex = tabs.selectedIndex;
+			if (curTabID && curTabID !== "zotero-pane") {
+				tabs.close(curTabID);
+			}
+			await Zotero.Reader.open(att.id);
+			if (Number.isInteger(curIndex) && curIndex >= 1 && tabs.selectedID && tabs.selectedID !== "zotero-pane") {
+				try { tabs.move(tabs.selectedID, curIndex); } catch (_) {}
+			}
+			return;
+		}
+
+		// Default: open in a new tab immediately after the current tab, keeping the current PDF open.
+		// If the target attachment is already open in a tab, Zotero.Reader.open switches to it directly.
+		const opts = {};
+		if (tabs) {
+			const curIndex = tabs.selectedIndex;
+			if (Number.isInteger(curIndex) && curIndex >= 1) {
+				opts.tabIndex = curIndex + 1;
+			}
+		}
+		await Zotero.Reader.open(att.id, undefined, opts);
+	}
+
+	async function showVersionSwitchPopup(btn, reader) {
+		const { currentItem, attachments } = await getReadableSiblingAttachments(reader);
+		if (!attachments.length) return;
+
+		const numEl = btn.querySelector("#number");
+		if (numEl) {
+			numEl.textContent = `共 ${attachments.length} 个版本`;
+		}
+
+		const win = (reader?._window && !reader._window.closed) ? reader._window : Zotero.getMainWindow();
+		const mainDoc = win?.document;
+		const popupset = mainDoc?.querySelector("popupset") || mainDoc?.documentElement;
+		if (!mainDoc || !popupset) return;
+
+		try {
+			mainDoc.getElementById(VERSION_POPUP_ID)?.remove();
+		} catch (_) {}
+
+		const popup = mainDoc.createXULElement("menupopup");
+		popup.id = VERSION_POPUP_ID;
+
+		for (const att of attachments) {
+			const mi = mainDoc.createXULElement("menuitem");
+			const isCurrent = currentItem && att.id === currentItem.id;
+			const displayTitle = att.getDisplayTitle();
+			mi.setAttribute("label", displayTitle);
+			mi.setAttribute("type", "checkbox");
+			if (isCurrent) {
+				mi.setAttribute("checked", "true");
+			}
+			const readerType = att.attachmentReaderType || (att.isPDFAttachment?.() ? "pdf" : "attachment");
+			mi.setAttribute(
+				"tooltiptext",
+				`${readerType}\n${displayTitle}\n左键：新标签页打开（保留当前 PDF）\nShift + 左键：替换当前标签页`
+			);
+			mi.addEventListener("command", (cmdEvent) => {
+				void openAttachmentVersion(att, currentItem, reader, win, !!cmdEvent.shiftKey);
+			});
+			popup.appendChild(mi);
+		}
+
+		popup.addEventListener("popuphidden", () => {
+			_lastVersionPopupHiddenAt = Date.now();
+			try { popup.remove(); } catch (_) {}
+		}, { once: true });
+
+		popupset.appendChild(popup);
+		popup.openPopup(btn, "after_start");
+	}
+
+	async function ensureFallbackVersionButton(doc, reader) {
+		if (!doc || !reader) return;
+		if (!getPref("enabled") || !getPref("openVersionInNewTab")) return;
+		if (doc.querySelector("#pdf-version-button")) return;
+
+		const { attachments } = await getReadableSiblingAttachments(reader);
+		if (attachments.length < 2) return;
+		if (doc.querySelector("#pdf-version-button")) return;
+
+		const customSections = doc.querySelector(".custom-sections");
+		if (!customSections) return;
+
+		const section = doc.createElement("div");
+		section.className = "section siautoattach-version-section";
+
+		const btn = doc.createElement("button");
+		btn.id = "pdf-version-button";
+		btn.className = "toolbar-button toolbar-dropdown-button siautoattach-reader-button";
+		btn.style.width = "fit-content";
+		btn.style.padding = "0 5px";
+		btn.tabIndex = -1;
+		btn.title = "切换 PDF 版本（默认新标签页打开）";
+
+		const span = doc.createElement("span");
+		span.id = "number";
+		span.style.marginRight = "3px";
+		span.style.whiteSpace = "nowrap";
+		span.style.overflow = "hidden";
+		span.style.textOverflow = "ellipsis";
+		span.textContent = `共 ${attachments.length} 个版本`;
+
+		const svgNS = "http://www.w3.org/2000/svg";
+		const svg = doc.createElementNS(svgNS, "svg");
+		svg.setAttribute("width", "8");
+		svg.setAttribute("height", "8");
+		svg.setAttribute("fill", "none");
+		const pathEl = doc.createElementNS(svgNS, "path");
+		pathEl.setAttribute("fill", "currentColor");
+		pathEl.setAttribute("d", "m0 2.707 4 4 4-4L7.293 2 4 5.293.707 2z");
+		svg.appendChild(pathEl);
+
+		btn.appendChild(span);
+		btn.appendChild(svg);
+		section.appendChild(btn);
+		customSections.appendChild(section);
+	}
+
+	function attachVersionSwitchInterceptor(doc, reader) {
+		if (!doc || !reader || _readerDocCleanups.has(doc)) return;
+
+		const onDocClick = (event) => {
+			if (!getPref("enabled") || !getPref("openVersionInNewTab")) return;
+			const targetEl = event.target && event.target.nodeType === 1 ? event.target : event.target?.parentElement;
+			const btn = targetEl?.closest?.("#pdf-version-button");
+			if (!btn) return;
+			event.preventDefault();
+			event.stopImmediatePropagation();
+			event.stopPropagation();
+			if (Date.now() - _lastVersionPopupHiddenAt < 180) return;
+			void showVersionSwitchPopup(btn, reader);
+		};
+
+		doc.addEventListener("click", onDocClick, true);
+
+		const win = doc.defaultView;
+		const cleanup = () => {
+			try { doc.removeEventListener("click", onDocClick, true); } catch (_) {}
+			try { win?.removeEventListener("unload", cleanup); } catch (_) {}
+			_readerDocCleanups.delete(doc);
+		};
+		try {
+			win?.addEventListener("unload", cleanup, { once: true });
+		} catch (_) {}
+		_readerDocCleanups.set(doc, cleanup);
+
+		// If no other plugin (e.g. Ethereal Style) added #pdf-version-button, show our own on multi-PDF items
+		try {
+			win?.setTimeout(() => {
+				void ensureFallbackVersionButton(doc, reader);
+			}, 250);
+		} catch (_) {}
+	}
+
+	function onRenderReaderToolbar(event) {
+		try {
+			const { doc, reader } = event || {};
+			if (doc && reader) {
+				attachVersionSwitchInterceptor(doc, reader);
+			}
+		} catch (e) {
+			Zotero.logError(e);
+		}
+	}
+
+	function registerReaderHooks() {
+		if (!_readerToolbarListenerRegistered && Zotero.Reader?.registerEventListener) {
+			Zotero.Reader.registerEventListener("renderToolbar", onRenderReaderToolbar, _ctx.pluginID);
+			_readerToolbarListenerRegistered = true;
+		}
+		try {
+			for (const reader of (Zotero.Reader?._readers || [])) {
+				const doc = reader?._iframeWindow?.document;
+				if (doc) {
+					attachVersionSwitchInterceptor(doc, reader);
+				}
+			}
+		} catch (e) {
+			Zotero.logError(e);
+		}
+	}
+
+	function unregisterReaderHooks() {
+		if (_readerToolbarListenerRegistered && Zotero.Reader?.unregisterEventListener) {
+			try {
+				Zotero.Reader.unregisterEventListener("renderToolbar", onRenderReaderToolbar);
+			} catch (_) {}
+			_readerToolbarListenerRegistered = false;
+		}
+		for (const cleanup of Array.from(_readerDocCleanups.values())) {
+			try { cleanup(); } catch (_) {}
+		}
+		_readerDocCleanups.clear();
+		for (const win of Zotero.getMainWindows()) {
+			try { win.document.getElementById(VERSION_POPUP_ID)?.remove(); } catch (_) {}
+		}
+	}
+
 	function injectFTL(win) {
 		try {
 			win?.MozXULElement?.insertFTLIfNeeded("siautoattach-addon.ftl");
@@ -1036,6 +1270,9 @@ Zotero.SIAutoAttach = (function () {
 			const symbol = Zotero.Prefs.registerObserver(fullKey, async () => {
 				if (k === "disableSnapshots") {
 					syncSnapshotPref();
+					return;
+				}
+				if (k === "openVersionInNewTab") {
 					return;
 				}
 				await syncTranslator(false);
@@ -1095,6 +1332,7 @@ Zotero.SIAutoAttach = (function () {
 			await syncConverterServer();
 			registerPrefObservers();
 			registerMenus();
+			registerReaderHooks();
 
 			Zotero.PreferencePanes.register({
 				pluginID: ctx.pluginID,
@@ -1122,6 +1360,7 @@ Zotero.SIAutoAttach = (function () {
 
 			unregisterPrefObservers();
 			unregisterMenus();
+			unregisterReaderHooks();
 			if (_notifierID) {
 				Zotero.Notifier.unregisterObserver(_notifierID);
 				_notifierID = null;

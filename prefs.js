@@ -2,6 +2,7 @@ pref("extensions.zotero.siautoattach.enabled", true);
 pref("extensions.zotero.siautoattach.includeSi", true);
 pref("extensions.zotero.siautoattach.disableSnapshots", true);
 pref("extensions.zotero.siautoattach.excludeNonSi", true);
+pref("extensions.zotero.siautoattach.openVersionInNewTab", true);
 pref("extensions.zotero.siautoattach.convertDocxToPdf", true);
 pref("extensions.zotero.siautoattach.redIconPreview", true);
 pref("extensions.zotero.siautoattach.converterPort", 23120);
