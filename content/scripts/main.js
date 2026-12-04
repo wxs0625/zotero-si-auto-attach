@@ -14,6 +14,21 @@ Zotero.SIAutoAttach = (function () {
 		"Cell Press.js",
 		"Embedded Metadata.js"
 	];
+	const PLAIN_UA_PUBLISHER_HOSTS = [
+		"onlinelibrary.wiley.com",
+		"pubs.acs.org",
+		"pubs.rsc.org",
+		"www.nature.com",
+		"nature.com",
+		"link.springer.com",
+		"www.sciencedirect.com",
+		"sciencedirect.com",
+		"ars.els-cdn.com",
+		"www.cell.com",
+		"cell.com",
+		"www.science.org",
+		"science.org"
+	];
 
 	const DEFAULTS = {
 		enabled: true,
@@ -777,43 +792,219 @@ Zotero.SIAutoAttach = (function () {
 		return false;
 	}
 
-	async function fetchHtmlForItem(url) {
+	function registerPublisherPlainUAHosts() {
 		try {
-			const xhr = await Zotero.HTTP.request("GET", url, {
+			if (!Zotero.VersionHeader?.registerPlainUAHost) return;
+			for (const host of PLAIN_UA_PUBLISHER_HOSTS) {
+				Zotero.VersionHeader.registerPlainUAHost(host);
+			}
+		} catch (e) {
+			Zotero.logError(e);
+		}
+	}
+
+	function getPlainFirefoxUA() {
+		try {
+			if (Zotero.VersionHeader?.getPlainFirefoxUA) {
+				return Zotero.VersionHeader.getPlainFirefoxUA();
+			}
+		} catch (_) {}
+		return "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:128.0) Gecko/20100101 Firefox/128.0";
+	}
+
+	function isChallengeHtml(html, status) {
+		const head = String(html || "").slice(0, 12000);
+		if (status === 403 || status === 503) {
+			if (!head.trim() || /just a moment|checking your browser|cf_chl_|challenges\.cloudflare\.com|enable javascript and cookies|attention required|verify you are human|captcha/i.test(head)) {
+				return true;
+			}
+		}
+		if (/<title>\s*(?:just a moment|attention required|one more step|access denied|robot or human)/i.test(head.slice(0, 4000))) {
+			return true;
+		}
+		if (/window\._cf_chl_opt|\/cdn-cgi\/challenge-platform\//i.test(head)) {
+			return true;
+		}
+		return false;
+	}
+
+	function getHostSafe(url) {
+		try {
+			return new URL(url).hostname.toLowerCase();
+		} catch (_) {
+			return "";
+		}
+	}
+
+	async function fetchHtmlViaHiddenBrowser(url, { maxWaitMs = 9000 } = {}) {
+		let HiddenBrowser;
+		try {
+			HiddenBrowser = ChromeUtils.importESModule("chrome://zotero/content/HiddenBrowser.mjs").HiddenBrowser;
+		} catch (_) {
+			try {
+				HiddenBrowser = ChromeUtils.import("chrome://zotero/content/HiddenBrowser.jsm").HiddenBrowser;
+			} catch (__) {
+				return null;
+			}
+		}
+
+		const browser = new HiddenBrowser({
+			useHiddenFrame: true,
+			customUserAgent: getPlainFirefoxUA()
+		});
+		try {
+			await browser._createdPromise;
+			const loaded = await browser.load(url);
+			if (!loaded) return null;
+
+			const deadline = Date.now() + maxWaitMs;
+			while (Date.now() < deadline) {
+				await Zotero.Promise.delay(700);
+				try {
+					const data = await browser.getPageData(["documentHTML", "channelInfo"], { timeout: 5000 });
+					const html = String(data?.documentHTML || "");
+					const status = data?.channelInfo?.responseStatus || 200;
+					const curSpec = browser.currentURI?.spec || url;
+					if (curSpec && !curSpec.startsWith("about:") && html.length > 200 && !isChallengeHtml(html, status)) {
+						return { url: curSpec, html };
+					}
+				} catch (_) {}
+			}
+		} catch (e) {
+			Zotero.debug("SIAutoAttach HiddenBrowser load failed: " + e);
+		} finally {
+			try { browser.destroy(); } catch (_) {}
+		}
+		return null;
+	}
+
+	async function fetchHtmlViaViewer(url, { timeoutMs = 90000 } = {}) {
+		if (typeof Zotero.openInViewer !== "function") return null;
+
+		const customUserAgent = getPlainFirefoxUA();
+		let win = null;
+		let wmListener = null;
+		let closedByUser = false;
+		let trackedXulWin = null;
+
+		try {
+			wmListener = {
+				onOpenWindow(xulWin) {
+					if (!trackedXulWin) trackedXulWin = xulWin;
+				},
+				onCloseWindow(xulWin) {
+					if (trackedXulWin && xulWin === trackedXulWin) {
+						closedByUser = true;
+					}
+				}
+			};
+			Services.wm.addListener(wmListener);
+
+			await new Promise((resolve) => {
+				win = Zotero.openInViewer(url, { customUserAgent });
+				win.addEventListener("load", resolve, { once: true });
+			});
+
+			const browser = win.document.querySelector("browser");
+			try { Zotero.Utilities.Internal.activate(win); } catch (_) { try { win.focus(); } catch (__) {} }
+			if (!browser) return null;
+
+			const deadline = Date.now() + timeoutMs;
+			let stableCleanCount = 0;
+			while (Date.now() < deadline && !closedByUser && !win.closed) {
+				await Zotero.Promise.delay(600);
+				if (closedByUser || win.closed) break;
+				try {
+					const curSpec = browser.currentURI?.spec || "";
+					if (!curSpec || curSpec.startsWith("about:") || curSpec.startsWith("chrome:")) {
+						stableCleanCount = 0;
+						continue;
+					}
+					const actor = browser.browsingContext?.currentWindowGlobal?.getActor("PageData");
+					if (!actor) {
+						stableCleanCount = 0;
+						continue;
+					}
+					const html = String(await actor.sendQuery("documentHTML") || "");
+					let status = 200;
+					try {
+						const ci = await actor.sendQuery("channelInfo");
+						if (ci && typeof ci.responseStatus === "number") status = ci.responseStatus;
+					} catch (_) {}
+
+					if (html.length > 400 && !isChallengeHtml(html, status)) {
+						stableCleanCount += 1;
+						if (stableCleanCount >= 2) {
+							return { url: curSpec, html };
+						}
+					} else {
+						stableCleanCount = 0;
+					}
+				} catch (_) {
+					stableCleanCount = 0;
+				}
+			}
+		} catch (e) {
+			Zotero.debug("SIAutoAttach Viewer load failed: " + e);
+		} finally {
+			if (wmListener) {
+				try { Services.wm.removeListener(wmListener); } catch (_) {}
+			}
+			if (win && !win.closed) {
+				try { win.close(); } catch (_) {}
+			}
+		}
+		return null;
+	}
+
+	async function fetchHtmlForItem(url, { allowViewer = true, xhr = false, referer = "", onNeedViewer = null } = {}) {
+		const host = getHostSafe(url);
+		if (host) {
+			try { Zotero.VersionHeader?.registerPlainUAHost?.(host); } catch (_) {}
+		}
+
+		try {
+			const headers = {
+				"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+			};
+			if (xhr) headers["X-Requested-With"] = "XMLHttpRequest";
+			if (referer) headers["Referer"] = referer;
+			const resp = await Zotero.HTTP.request("GET", url, {
 				timeout: 20000,
 				successCodes: false,
-				headers: {
-					"Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
-				}
+				headers
 			});
-			const finalUrl = xhr.responseURL || url;
-			const html = String(xhr.responseText || "");
-			if (xhr.status >= 200 && xhr.status < 400 && html && !/just a moment|checking your browser|cf_chl_/i.test(html.slice(0, 4000))) {
+			const finalUrl = resp.responseURL || url;
+			const html = String(resp.responseText || "");
+			if (resp.status >= 200 && resp.status < 400 && html && !isChallengeHtml(html, resp.status)) {
 				return { url: finalUrl, html };
 			}
 		} catch (e) {}
 
-		try {
-			let HiddenBrowser;
-			try {
-				HiddenBrowser = ChromeUtils.importESModule("chrome://zotero/content/HiddenBrowser.mjs").HiddenBrowser;
-			} catch (_) {
-				HiddenBrowser = ChromeUtils.import("chrome://zotero/content/HiddenBrowser.jsm").HiddenBrowser;
-			}
-			const browser = new HiddenBrowser({ useHiddenFrame: true });
-			try {
-				if (await browser.load(url)) {
-					await Zotero.Promise.delay(2500);
-					const doc = await browser.getDocument();
-					const html = String(doc?.documentElement?.outerHTML || "");
-					return { url: browser.currentURI?.spec || url, html };
-				}
-			} finally {
-				browser.destroy();
-			}
-		} catch (e) {
-			Zotero.debug("SIAutoAttach HiddenBrowser load failed: " + e);
+		const hiddenPage = await fetchHtmlViaHiddenBrowser(url, { maxWaitMs: 9000 });
+		if (hiddenPage) return hiddenPage;
+
+		if (allowViewer) {
+			try { onNeedViewer?.(); } catch (_) {}
+			const viewerPage = await fetchHtmlViaViewer(url);
+			if (viewerPage) return viewerPage;
 		}
+		return null;
+	}
+
+	async function readLocalSnapshotHtml(item) {
+		try {
+			for (const id of item.getAttachments()) {
+				const att = Zotero.Items.get(id);
+				if (!att || att.deleted || !att.isSnapshotAttachment?.()) continue;
+				const fp = await att.getFilePathAsync();
+				if (!fp || !(await IOUtils.exists(fp))) continue;
+				const html = await IOUtils.readUTF8(fp);
+				if (html && html.length > 200) {
+					return { html, url: String(att.getField("url") || item.getField("url") || "").trim() };
+				}
+			}
+		} catch (_) {}
 		return null;
 	}
 
@@ -834,9 +1025,9 @@ Zotero.SIAutoAttach = (function () {
 			if (excludeNonSi && excludeRe.test(label + " " + abs)) return;
 
 			let ext = null;
-			if (/\.pdf(?:[?#&]|$)|\/article-supplement\/\d+\/pdf\//i.test(abs)) ext = "pdf";
-			else if (/\.docx(?:[?#&]|$)|\/article-supplement\/\d+\/docx\//i.test(abs)) ext = "docx";
-			else if (/\.doc(?:[?#&]|$)|\/article-supplement\/\d+\/doc\//i.test(abs)) ext = "doc";
+			if (/\.pdf(?:[?#&]|$)|\/article-supplement\/\d+\/pdf\/|[?&]file=[^&]+\.pdf(?:&|$)/i.test(abs)) ext = "pdf";
+			else if (/\.docx(?:[?#&]|$)|\/article-supplement\/\d+\/docx\/|[?&]file=[^&]+\.docx(?:&|$)/i.test(abs)) ext = "docx";
+			else if (/\.doc(?:[?#&]|$)|\/article-supplement\/\d+\/doc\/|[?&]file=[^&]+\.doc(?:&|$)/i.test(abs)) ext = "doc";
 			if (!ext) return;
 			if ((ext === "docx" || ext === "doc") && !allowWord) return;
 			if (seen.has(abs)) return;
@@ -862,6 +1053,14 @@ Zotero.SIAutoAttach = (function () {
 		}
 
 		if (!found.length) {
+			const wileyRegex = /(?:href\s*=\s*["']?)(\/action\/downloadSupplement\?[^"'\s<>]+|https?:\/\/[^"'\s<>]+\/action\/downloadSupplement\?[^"'\s<>]+|\/doi\/suppl\/[^"'\s<>]+\/suppl_file\/[^"'\s<>]+)/gi;
+			let wm;
+			while ((wm = wileyRegex.exec(html)) !== null) {
+				add(wm[1], "");
+			}
+		}
+
+		if (!found.length) {
 			const eidRegex = /1-s2\.0-[A-Z0-9]+-mmc\d+\.(?:pdf|docx?)/gi;
 			let m;
 			while ((m = eidRegex.exec(html)) !== null) {
@@ -872,6 +1071,173 @@ Zotero.SIAutoAttach = (function () {
 		const pdfs = found.filter(c => c.ext === "pdf");
 		if (pdfs.length) return pdfs;
 		return found.filter(c => c.ext === "docx" || c.ext === "doc");
+	}
+
+	function extractWileySupplUrl(html, baseUrl, doi) {
+		if (html) {
+			const m = html.match(/data-suppl\s*=\s*["']([^"']+)["']/i);
+			if (m && m[1]) {
+				try {
+					return new URL(m[1].replace(/&amp;/g, "&").split("?")[0], baseUrl || "https://onlinelibrary.wiley.com/").href;
+				} catch (_) {}
+			}
+		}
+		const cleanDoi = String(doi || "").trim();
+		if (cleanDoi) {
+			return `https://onlinelibrary.wiley.com/doi/suppl/${cleanDoi}`;
+		}
+		const mUrl = String(baseUrl || "").match(/onlinelibrary\.wiley\.com\/doi\/(?:(?:abs|full|epdf|pdf|pdfdirect)\/)?(10\.[^?#]+)/i);
+		if (mUrl && mUrl[1]) {
+			return `https://onlinelibrary.wiley.com/doi/suppl/${mUrl[1]}`;
+		}
+		return null;
+	}
+
+	function detectBinarySiKind(bytes, extHint) {
+		if (!bytes || bytes.byteLength < 8) return null;
+		// %PDF-
+		if (bytes[0] === 0x25 && bytes[1] === 0x50 && bytes[2] === 0x44 && bytes[3] === 0x46 && bytes[4] === 0x2d) {
+			return "pdf";
+		}
+		// PK (docx zip)
+		if (bytes[0] === 0x50 && bytes[1] === 0x4b && bytes[2] === 0x03 && bytes[3] === 0x04) {
+			return "docx";
+		}
+		// OLE compound doc
+		if (bytes[0] === 0xd0 && bytes[1] === 0xcf && bytes[2] === 0x11 && bytes[3] === 0xe0) {
+			return "doc";
+		}
+		const head = new TextDecoder().decode(bytes.subarray(0, 64)).trimStart().toLowerCase();
+		if (head.startsWith("<!doc") || head.startsWith("<html") || head.startsWith("<?xml")) {
+			return null;
+		}
+		return extHint || null;
+	}
+
+	async function downloadAndAttachSi(item, target, referrerUrl) {
+		const host = getHostSafe(target.url);
+		if (host) {
+			try { Zotero.VersionHeader?.registerPlainUAHost?.(host); } catch (_) {}
+		}
+
+		const jobDir = PathUtils.join(getCacheDir(), `fetch_${item.id}_${Date.now()}`);
+		await IOUtils.makeDirectory(jobDir, { ignoreExisting: true });
+		try {
+			let bytes = null;
+			let kind = null;
+			try {
+				const xhr = await Zotero.HTTP.request("GET", target.url, {
+					responseType: "arraybuffer",
+					timeout: 45000,
+					successCodes: false,
+					headers: {
+						"Accept": "application/pdf,application/octet-stream,*/*;q=0.8",
+						"Referer": referrerUrl || target.url
+					}
+				});
+				if (xhr.status >= 200 && xhr.status < 400 && xhr.response) {
+					const u8 = new Uint8Array(xhr.response);
+					const detected = u8.byteLength >= 500 ? detectBinarySiKind(u8, target.ext) : null;
+					if (detected) {
+						bytes = u8;
+						kind = detected;
+					}
+				}
+			} catch (e) {
+				Zotero.debug("SIAutoAttach direct binary download failed: " + e);
+			}
+
+			if (bytes && kind === "pdf") {
+				const pdfFile = PathUtils.join(jobDir, "Supporting Information PDF.pdf");
+				await IOUtils.write(pdfFile, bytes);
+				await Zotero.Attachments.importFromFile({
+					file: pdfFile,
+					parentItemID: item.id,
+					libraryID: item.libraryID,
+					title: "Supporting Information PDF",
+					contentType: "application/pdf"
+				});
+				return true;
+			}
+
+			if (bytes && (kind === "docx" || kind === "doc")) {
+				const srcFile = PathUtils.join(jobDir, `Supporting Information.${kind}`);
+				await IOUtils.write(srcFile, bytes);
+				if (getPref("convertDocxToPdf")) {
+					const outPdf = PathUtils.join(jobDir, "Supporting Information PDF.pdf");
+					try {
+						await runPsDocxToPdf(srcFile, outPdf);
+						if (await IOUtils.exists(outPdf)) {
+							await Zotero.Attachments.importFromFile({
+								file: outPdf,
+								parentItemID: item.id,
+								libraryID: item.libraryID,
+								title: "Supporting Information PDF",
+								contentType: "application/pdf"
+							});
+							return true;
+						}
+					} catch (convErr) {
+						Zotero.logError(convErr);
+					}
+				}
+				await Zotero.Attachments.importFromFile({
+					file: srcFile,
+					parentItemID: item.id,
+					libraryID: item.libraryID,
+					title: "Supporting Information PDF"
+				});
+				return true;
+			}
+
+			// Fallback to Zotero BrowserRequest.downloadPDF for PDF URLs
+			if (target.ext === "pdf" && Zotero.BrowserRequest?.downloadPDF) {
+				const pdfFile = PathUtils.join(jobDir, "Supporting Information PDF.pdf");
+				try {
+					await Zotero.BrowserRequest.downloadPDF(target.url, pdfFile, { shouldDisplayCaptcha: false });
+					if (await IOUtils.exists(pdfFile)) {
+						const head = await IOUtils.read(pdfFile, { maxBytes: 16 });
+						if (detectBinarySiKind(head, "pdf") === "pdf") {
+							await Zotero.Attachments.importFromFile({
+								file: pdfFile,
+								parentItemID: item.id,
+								libraryID: item.libraryID,
+								title: "Supporting Information PDF",
+								contentType: "application/pdf"
+							});
+							return true;
+						}
+					}
+				} catch (_) {}
+			}
+
+			// Last fallback: Zotero.Attachments.importFromURL
+			const att = await Zotero.Attachments.importFromURL({
+				url: target.url,
+				parentItemID: item.id,
+				libraryID: item.libraryID,
+				title: "Supporting Information PDF",
+				referrer: referrerUrl || target.url
+			});
+			if (att) {
+				const fp = await att.getFilePathAsync();
+				if (fp && await IOUtils.exists(fp)) {
+					const head = await IOUtils.read(fp, { maxBytes: 64 });
+					const detected = detectBinarySiKind(head, target.ext);
+					if (!detected) {
+						await att.eraseTx();
+						return false;
+					}
+				}
+				if ((target.ext === "docx" || target.ext === "doc") && getPref("convertDocxToPdf")) {
+					await convertDocxAttachment(att, true);
+				}
+				return true;
+			}
+			return false;
+		} finally {
+			try { await IOUtils.remove(jobDir, { recursive: true, ignoreAbsent: true }); } catch (_) {}
+		}
 	}
 
 	async function fetchSiForExistingItems(items) {
@@ -885,7 +1251,8 @@ Zotero.SIAutoAttach = (function () {
 		let skipped = 0;
 		let failed = 0;
 
-		for (const item of items) {
+		for (let idx = 0; idx < items.length; idx++) {
+			const item = items[idx];
 			try {
 				const existingHasSi = item.getAttachments().some(id => {
 					const a = Zotero.Items.get(id);
@@ -906,21 +1273,60 @@ Zotero.SIAutoAttach = (function () {
 					continue;
 				}
 
-				const page = await fetchHtmlForItem(startUrl);
-				if (!page) {
-					failed++;
-					continue;
+				prog.setText(`正在补抓 (${idx + 1}/${items.length})：${String(item.getField("title") || "").slice(0, 32)}...`);
+				const onNeedViewer = () => {
+					prog.setText("检测到出版商安全验证，请在弹出窗口中点击完成验证（通过后自动关闭）...");
+				};
+
+				let pageUrl = startUrl;
+				let candidates = [];
+				let snap = await readLocalSnapshotHtml(item);
+				if (snap) {
+					pageUrl = snap.url || startUrl;
+					candidates = extractSiCandidatesFromHtml(snap.html, pageUrl);
 				}
 
-				let candidates = extractSiCandidatesFromHtml(page.html, page.url);
-				if (!candidates.length && /onlinelibrary\.wiley\.com/i.test(page.url)) {
-					const pDoc = new DOMParser().parseFromString(page.html, "text/html");
-					const dataSuppl = pDoc.querySelector("[data-suppl]")?.getAttribute("data-suppl");
-					if (dataSuppl) {
-						const supplUrl = new URL(dataSuppl.split("?")[0], page.url).href;
-						const subPage = await fetchHtmlForItem(supplUrl);
+				const isWiley = /onlinelibrary\.wiley\.com/i.test(pageUrl) || /^10\.1002\//i.test(doi);
+
+				if (!candidates.length && isWiley) {
+					const supplUrl = extractWileySupplUrl(snap?.html || "", pageUrl, doi);
+					if (supplUrl) {
+						// Fast path: try fetching Wiley /doi/suppl/ silently first (works immediately if cf_clearance is cached)
+						let subPage = await fetchHtmlForItem(supplUrl, { allowViewer: false, xhr: true, referer: pageUrl });
 						if (subPage) {
-							candidates = extractSiCandidatesFromHtml(subPage.html, page.url);
+							candidates = extractSiCandidatesFromHtml(subPage.html, pageUrl);
+						}
+						// If blocked by Cloudflare, clear challenge on the article page via Zotero viewer, then fetch /doi/suppl/
+						if (!candidates.length) {
+							const articlePage = await fetchHtmlForItem(pageUrl, { allowViewer: true, onNeedViewer });
+							if (articlePage) {
+								pageUrl = articlePage.url || pageUrl;
+								candidates = extractSiCandidatesFromHtml(articlePage.html, pageUrl);
+								if (!candidates.length) {
+									const supplUrl2 = extractWileySupplUrl(articlePage.html, pageUrl, doi) || supplUrl;
+									const subPage2 = await fetchHtmlForItem(supplUrl2, { allowViewer: false, xhr: true, referer: pageUrl });
+									if (subPage2) {
+										candidates = extractSiCandidatesFromHtml(subPage2.html, pageUrl);
+									}
+								}
+							}
+						}
+					}
+				}
+
+				if (!candidates.length && !isWiley) {
+					const page = await fetchHtmlForItem(startUrl, { allowViewer: true, onNeedViewer });
+					if (page) {
+						pageUrl = page.url || startUrl;
+						candidates = extractSiCandidatesFromHtml(page.html, pageUrl);
+						if (!candidates.length && /onlinelibrary\.wiley\.com/i.test(pageUrl)) {
+							const supplUrl = extractWileySupplUrl(page.html, pageUrl, doi);
+							if (supplUrl) {
+								const subPage = await fetchHtmlForItem(supplUrl, { allowViewer: false, xhr: true, referer: pageUrl });
+								if (subPage) {
+									candidates = extractSiCandidatesFromHtml(subPage.html, pageUrl);
+								}
+							}
 						}
 					}
 				}
@@ -930,19 +1336,10 @@ Zotero.SIAutoAttach = (function () {
 					continue;
 				}
 
-				const target = candidates[0];
-				let att = await Zotero.Attachments.importFromURL({
-					url: target.url,
-					parentItemID: item.id,
-					libraryID: item.libraryID,
-					title: "Supporting Information PDF",
-					referrer: page.url
-				});
-
-				if (att && (target.ext === "docx" || target.ext === "doc") && getPref("convertDocxToPdf")) {
-					await convertDocxAttachment(att, true);
-				}
-				added++;
+				prog.setText(`正在下载并挂载支撑文献 (${idx + 1}/${items.length})...`);
+				const ok = await downloadAndAttachSi(item, candidates[0], pageUrl);
+				if (ok) added++;
+				else failed++;
 			} catch (e) {
 				Zotero.logError(e);
 				failed++;
@@ -1325,6 +1722,7 @@ Zotero.SIAutoAttach = (function () {
 				Zotero.uiReadyPromise
 			]);
 
+			registerPublisherPlainUAHosts();
 			await extractBundledResources();
 			syncSnapshotPref();
 			await syncTranslator(false);
