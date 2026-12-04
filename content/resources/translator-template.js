@@ -27,7 +27,8 @@ const TRANSLATOR_IDS = {
 	NATURE: '6614a99-479a-4524-8e30-686e4d66663e',
 	SPRINGER: 'd6c6210a-297c-4b2c-8c43-48cb503cc49e',
 	SCIENCEDIRECT: 'b6d0a7a-d076-48ae-b2f0-b6de28b194e',
-	CELL: 'f26cfb71-efd7-47ae-a28c-d4d8852096bd'
+	CELL: 'f26cfb71-efd7-47ae-a28c-d4d8852096bd',
+	EMBEDDED_METADATA: '951c027d-74ac-47d4-a107-9c3069ab7b48'
 };
 
 function getHost(url) {
@@ -564,6 +565,102 @@ function appendSupportingInfo(item, preparedList) {
 	}
 }
 
+async function runDelegateTranslator(doc, delegateId, preparedList) {
+	const translator = Zotero.loadTranslator('web');
+	translator.setTranslator(delegateId);
+	translator.setDocument(doc);
+	let completedCount = 0;
+	let delegateError = null;
+	translator.setHandler('itemDone', function (obj, item) {
+		completedCount += 1;
+		try {
+			appendSupportingInfo(item, preparedList);
+		}
+		catch (e) {
+			Z.debug('SI Auto-Attach error appending SI: ' + e);
+		}
+		item.complete();
+	});
+	translator.setHandler('error', function (obj, err) {
+		delegateError = err || new Error('Delegate translator error');
+	});
+	await new Promise((resolve) => {
+		let settled = false;
+		const finish = () => {
+			if (!settled) {
+				settled = true;
+				resolve();
+			}
+		};
+		translator.setHandler('done', finish);
+		Promise.resolve(translator.translate()).then(finish, (err) => {
+			delegateError = delegateError || err;
+			finish();
+		});
+	});
+	if (completedCount === 0 && delegateError) {
+		throw delegateError;
+	}
+	return completedCount;
+}
+
+function getMetaValues(doc, names) {
+	if (!doc || !doc.querySelectorAll) return [];
+	const vals = [];
+	for (const name of names) {
+		for (const el of doc.querySelectorAll(`meta[name="${name}"], meta[property="${name}"]`)) {
+			const v = (el.getAttribute('content') || '').trim();
+			if (v) vals.push(v);
+		}
+	}
+	return vals;
+}
+
+function saveFallbackItem(doc, url, route, preparedList) {
+	const item = new Zotero.Item((route && route.itemType) || 'journalArticle');
+	item.title = getMetaValues(doc, ['citation_title', 'dc.title', 'DC.Title', 'og:title'])[0] || (doc.title || '').trim();
+	item.url = url;
+	const doi = getMetaValues(doc, ['citation_doi', 'dc.identifier', 'DC.Identifier'])
+		.map(v => v.replace(/^doi:\s*/i, '').trim())
+		.find(v => /^10\.\d{4,9}\//.test(v));
+	if (doi) item.DOI = doi;
+	const pub = getMetaValues(doc, ['citation_journal_title', 'citation_book_title', 'prism.publicationName'])[0];
+	if (pub) item.publicationTitle = pub;
+	const date = getMetaValues(doc, ['citation_publication_date', 'citation_online_date', 'citation_date', 'dc.date'])[0];
+	if (date) item.date = date;
+	const vol = getMetaValues(doc, ['citation_volume', 'prism.volume'])[0];
+	if (vol) item.volume = vol;
+	const issue = getMetaValues(doc, ['citation_issue', 'prism.number'])[0];
+	if (issue) item.issue = issue;
+	const firstPage = getMetaValues(doc, ['citation_firstpage'])[0];
+	const lastPage = getMetaValues(doc, ['citation_lastpage'])[0];
+	if (firstPage) item.pages = lastPage ? `${firstPage}-${lastPage}` : firstPage;
+	const authors = getMetaValues(doc, ['citation_author', 'dc.creator', 'DC.Creator']);
+	for (const a of authors) {
+		if (typeof ZU !== 'undefined' && ZU.cleanAuthor) {
+			item.creators.push(ZU.cleanAuthor(a, 'author', a.includes(',')));
+		}
+		else {
+			const parts = a.split(/\s+/);
+			const lastName = parts.pop() || a;
+			item.creators.push({ firstName: parts.join(' '), lastName, creatorType: 'author' });
+		}
+	}
+	const pdfUrl = getMetaValues(doc, ['citation_pdf_url'])[0];
+	if (pdfUrl) {
+		const absPdf = resolveAbsUrl(pdfUrl, url);
+		if (absPdf) {
+			item.attachments.push({
+				url: absPdf,
+				title: 'Full Text PDF',
+				mimeType: 'application/pdf'
+			});
+		}
+	}
+	appendSupportingInfo(item, preparedList);
+	item.complete();
+}
+
 async function doWeb(doc, url) {
 	const route = resolveRoute(doc, url);
 	if (!route) return;
@@ -578,17 +675,26 @@ async function doWeb(doc, url) {
 		Z.debug('SI Auto-Attach error while finding SI: ' + e);
 	}
 
-	const translator = Zotero.loadTranslator('web');
-	translator.setTranslator(route.delegateId);
-	translator.setDocument(doc);
-	translator.setHandler('itemDone', function (obj, item) {
-		try {
-			appendSupportingInfo(item, preparedList);
-		}
-		catch (e) {
-			Z.debug('SI Auto-Attach error appending SI: ' + e);
-		}
-		item.complete();
-	});
-	await translator.translate();
+	let completed = 0;
+	try {
+		completed = await runDelegateTranslator(doc, route.delegateId, preparedList);
+	}
+	catch (e) {
+		Z.debug(`SI Auto-Attach primary delegate (${route.delegateId}) failed: ${e}`);
+	}
+
+	if (completed > 0) return;
+
+	try {
+		Z.debug('SI Auto-Attach falling back to Embedded Metadata translator');
+		completed = await runDelegateTranslator(doc, TRANSLATOR_IDS.EMBEDDED_METADATA, preparedList);
+	}
+	catch (e) {
+		Z.debug(`SI Auto-Attach Embedded Metadata fallback failed: ${e}`);
+	}
+
+	if (completed > 0) return;
+
+	Z.debug('SI Auto-Attach using direct meta-tag fallback item');
+	saveFallbackItem(doc, url, route, preparedList);
 }

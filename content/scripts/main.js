@@ -3,6 +3,17 @@ Zotero.SIAutoAttach = (function () {
 	const PREF_PREFIX = "siautoattach.";
 	const TRANSLATOR_FILENAME = "Supporting Information Auto-Attach.js";
 	const ITEM_MENU_ID = "siautoattach-itemmenu";
+	const REQUIRED_DELEGATE_TRANSLATORS = [
+		"Wiley Online Library.js",
+		"Silverchair.js",
+		"Atypon Journals.js",
+		"RSC Publishing.js",
+		"Nature Publishing Group.js",
+		"Springer Link.js",
+		"ScienceDirect.js",
+		"Cell Press.js",
+		"Embedded Metadata.js"
+	];
 
 	const DEFAULTS = {
 		enabled: true,
@@ -342,7 +353,7 @@ Zotero.SIAutoAttach = (function () {
 				const convPromise = ensureConverted(targetUrl, referer, extHint);
 				await Promise.race([
 					convPromise.catch(() => null),
-					Zotero.Promise.delay(7000)
+					Zotero.Promise.delay(2500)
 				]);
 				sendTextResponse(request, response, 200, "OK", "application/json", JSON.stringify({ ready: true }));
 			} catch (e) {
@@ -456,7 +467,117 @@ Zotero.SIAutoAttach = (function () {
 		}
 	}
 
+	async function countTranslatorFiles() {
+		try {
+			const dir = Zotero.getTranslatorsDirectory().path;
+			const children = await IOUtils.getChildren(dir);
+			return children.filter(p => /\.js$/i.test(p)).length;
+		} catch (e) {
+			return 0;
+		}
+	}
+
+	async function findOmniJaWithTranslators() {
+		const candidates = [];
+		try {
+			const aChrom = Services.dirsvc.get("AChrom", Components.interfaces.nsIFile);
+			if (aChrom && aChrom.parent) {
+				candidates.push(PathUtils.join(aChrom.parent.path, "omni.ja"));
+			}
+		} catch (e) {}
+		try {
+			const curProc = Services.dirsvc.get("CurProcD", Components.interfaces.nsIFile);
+			if (curProc) {
+				candidates.push(PathUtils.join(curProc.path, "app", "omni.ja"));
+				candidates.push(PathUtils.join(curProc.path, "omni.ja"));
+			}
+		} catch (e) {}
+
+		const seen = new Set();
+		for (const omniPath of candidates) {
+			if (!omniPath || seen.has(omniPath)) continue;
+			seen.add(omniPath);
+			try {
+				if (!(await IOUtils.exists(omniPath))) continue;
+				const { FileUtils } = ChromeUtils.importESModule("resource://gre/modules/FileUtils.sys.mjs");
+				const zr = Components.classes["@mozilla.org/libjar/zip-reader;1"]
+					.createInstance(Components.interfaces.nsIZipReader);
+				zr.open(new FileUtils.File(omniPath));
+				try {
+					const entries = zr.findEntries("translators/*.js");
+					if (entries && entries.hasMore()) {
+						return omniPath;
+					}
+				} finally {
+					zr.close();
+				}
+			} catch (e) {}
+		}
+		return null;
+	}
+
+	async function ensureBundledTranslators() {
+		try {
+			if (Zotero.Schema && Zotero.Schema.schemaUpdatePromise) {
+				await Zotero.Schema.schemaUpdatePromise;
+			}
+		} catch (e) {}
+
+		const dir = Zotero.getTranslatorsDirectory().path;
+		let missingRequired = false;
+		for (const name of REQUIRED_DELEGATE_TRANSLATORS) {
+			if (!(await IOUtils.exists(PathUtils.join(dir, name)))) {
+				missingRequired = true;
+				break;
+			}
+		}
+		const existingCount = await countTranslatorFiles();
+		if (!missingRequired && existingCount >= 50) {
+			return 0;
+		}
+
+		Zotero.debug(`SI Auto-Attach: translators directory incomplete (count=${existingCount}, missingRequired=${missingRequired}); restoring bundled translators...`);
+
+		let restored = 0;
+		const omniPath = await findOmniJaWithTranslators();
+		if (omniPath) {
+			const { FileUtils } = ChromeUtils.importESModule("resource://gre/modules/FileUtils.sys.mjs");
+			const zr = Components.classes["@mozilla.org/libjar/zip-reader;1"]
+				.createInstance(Components.interfaces.nsIZipReader);
+			zr.open(new FileUtils.File(omniPath));
+			try {
+				const entries = zr.findEntries("translators/*.js");
+				while (entries.hasMore()) {
+					const entry = entries.getNext();
+					const fileName = entry.slice("translators/".length);
+					if (!fileName || fileName.includes("/") || fileName.includes("\\")) continue;
+					const destPath = PathUtils.join(dir, fileName);
+					if (await IOUtils.exists(destPath)) continue;
+					try {
+						zr.extract(entry, new FileUtils.File(destPath));
+						restored++;
+					} catch (ex) {
+						Zotero.logError(ex);
+					}
+				}
+			} finally {
+				zr.close();
+			}
+		}
+
+		if (restored > 0) {
+			Zotero.debug(`SI Auto-Attach: restored ${restored} official bundled translator(s) from ${omniPath}`);
+		}
+		return restored;
+	}
+
 	async function syncTranslator(forceReinit = false) {
+		let restoredCount = 0;
+		try {
+			restoredCount = await ensureBundledTranslators();
+		} catch (e) {
+			Zotero.logError(e);
+		}
 		const enabled = !!getPref("enabled");
 		const includeSi = !!getPref("includeSi");
 		const translatorPath = getTranslatorPath();
@@ -520,6 +641,8 @@ Zotero.SIAutoAttach = (function () {
 		if (needWrite || forceReinit) {
 			const finalCode = buildSource(formatSqlDate(new Date()));
 			await IOUtils.writeUTF8(translatorPath, finalCode);
+			await Zotero.Translators.reinit();
+		} else if (restoredCount > 0) {
 			await Zotero.Translators.reinit();
 		}
 	}
@@ -949,8 +1072,9 @@ Zotero.SIAutoAttach = (function () {
 		const port = parseInt(getPref("converterPort"), 10) || 23120;
 		const alive = !!(_httpServer && _activeConverterPort === port);
 		const transExists = await IOUtils.exists(getTranslatorPath());
+		const totalTranslators = await countTranslatorFiles();
 		el.textContent =
-			`自定义翻译器：${transExists ? "已启用" : "已停用"} ｜ ` +
+			`自定义翻译器：${transExists ? "已启用" : "已停用"}（翻译器库共 ${totalTranslators} 个）｜ ` +
 			`Zotero 内置前置转换服务 (127.0.0.1:${port})：${alive ? "运行中（零外部依赖，无需 Node.js）" : "未运行"}`;
 	}
 
