@@ -3,6 +3,8 @@ siautoattach-menuitem-fetch =
     .label = 补抓支撑文献 PDF{ $reason }
 siautoattach-menuitem-convert =
     .label = 将 Word 支撑文献转为 PDF{ $reason }
+siautoattach-menuitem-merge =
+    .label = 拼接正文与支撑文献 PDF{ $reason }
 
 siautoattach-pref-general-title = 核心功能
 siautoattach-pref-enabled =
@@ -16,6 +18,29 @@ siautoattach-pref-exclude-non-si =
     .label = 自动过滤非支撑材料（跳过 Peer Review、Reporting Summary、视频/表格、ScienceDirect 合并重复文件）
 siautoattach-pref-open-version-new-tab =
     .label = 切换 PDF 版本默认在新标签页打开（不关闭当前正文 PDF；按住 Shift 点击可替换当前页）
+
+siautoattach-pref-merge-title = 正文与支撑文献 PDF 拼接（AI 对话增强）
+siautoattach-pref-auto-merge =
+    .label = 抓取或补抓完成后自动将正文 PDF 与支撑文献 PDF 拼接合并（并自动注入 Supporting Information 书签）
+siautoattach-pref-merge-mode-label = 拼接保留方式：
+siautoattach-pref-merge-mode-separate =
+    .label = 生成独立合并附件 Full Text + SI PDF（同时保留原正文与 SI）
+siautoattach-pref-merge-mode-append =
+    .label = 直接追加到 Full Text PDF 末尾（同时保留独立 SI，最适合 Zotero GPT 等默认读主 PDF 的 AI 插件）
+siautoattach-pref-merge-mode-single =
+    .label = 仅保留合并后的单个 Full Text PDF（合并后自动删除独立 SI）
+siautoattach-pref-merge-help = 也可随时在文献列表右键点击「拼接正文与支撑文献 PDF」对单篇或多篇文献一键拼接。
+
+siautoattach-pref-remote-title = 远程兜底下载服务（无校园网/数据库权限时调用）
+siautoattach-pref-remote-enabled =
+    .label = 当本地网络无权限下载文献或支撑文献（401/403/付费墙/未找到）时，调用远程服务接口下载
+siautoattach-pref-remote-fulltext =
+    .label = 若条目缺失正文 PDF（Full Text PDF），同时请求远程服务补全正文
+siautoattach-pref-remote-autosave =
+    .label = 浏览器抓取新文献后若发现缺失正文或 SI，自动在后台触发远程兜底补抓
+siautoattach-pref-remote-url-label = 服务端接口地址：
+siautoattach-pref-remote-key-label = 接口密钥 / Token（可选）：
+siautoattach-pref-remote-help = 接口协议：POST JSON { doi, url, title, publisher, needFullText, needSi, candidateSiUrls }，支持返回 JSON (url/base64) 或直接返回 PDF 二进制流。
 
 siautoattach-pref-word-title = Word (.docx / .doc) 转 PDF
 siautoattach-pref-convert-docx =

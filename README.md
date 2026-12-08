@@ -79,6 +79,112 @@
 | **支持的出版商** | 8 大主流出版社独立开关，取消勾选即刻回退至官方默认抓取逻辑 |
 | **状态与维护** | 实时检测当前转换器状态、内置前置服务状态，提供一键刷新与缓存清空按钮 |
 
+
+---
+
+## 🤖 正文与支撑文献 PDF 拼接（AI 对话增强，v1.1.0+）
+
+在使用 **Zotero GPT**、**Garden** 或将 PDF 投喂给大模型对话时，模型默认通常只读取主附件 `Full Text PDF`，导致漏掉 SI 中的关键合成步骤、表征参数与补充图表。
+
+本插件基于 Zotero 原生文档引擎实现了**零外部依赖的无损 PDF 拼接**，并自动在合并后的 PDF 目录（Outlines）中写入 **`Supporting Information` 书签**：
+
+- **随时右键一键拼接**：选中单篇或多篇文献 → 右键点击 **「拼接正文与支撑文献 PDF」**（若含 Word 格式 SI 会自动先转为 PDF 再拼接）。
+- **支持抓取/补抓后自动拼接**（可在 `设置 → 支撑文献抓取` 中开启，提供 3 种保留方式）：
+  1. **生成独立合并附件 `Full Text + SI PDF`**（同时保留原 `Full Text PDF` 与 `Supporting Information PDF`）；
+  2. **直接追加到 `Full Text PDF` 末尾（保留独立 SI）**：双击文献或打开 Zotero GPT 时默认即读取「正文 + SI 完整版」，同时仍可通过右上角版本切换单独对照查看 SI；
+  3. **仅保留合并后的单个 `Full Text PDF`**（合并完成后自动移除独立 SI）。
+
+---
+
+## 🌐 远程兜底下载服务接口规范（无校园网权限时调用，v1.1.0+）
+
+当你在校外或无订阅权限的网络环境下，本地无法下载付费墙内的正文 PDF 或支撑文献（返回 `401/403`、登录页或抓取失败）时，开启 **「远程兜底下载服务」** 后，插件会自动向你自建的服务端发起请求获取文献与 SI。
+
+### 1. 请求协议
+
+- **URL**：在插件设置中配置（例如 `http://your-server:8090/api/v1/fetch`；若仅填写 `http://your-server:8090`，插件会自动补全为 `/api/v1/fetch`）
+- **Method**：`POST`
+- **Headers**：
+  - `Content-Type: application/json`
+  - `Authorization: Bearer <你的密钥>` 与 `X-API-Key: <你的密钥>`（当配置了接口密钥时自动附带）
+- **Request JSON Body**：
+  ```json
+  {
+    "doi": "10.1002/adfm.79063",
+    "url": "https://onlinelibrary.wiley.com/doi/abs/10.1002/adfm.79063",
+    "title": "Bis-Fullerene With Conjugated Bridge...",
+    "publicationTitle": "Advanced Functional Materials",
+    "publisher": "wiley",
+    "needFullText": true,
+    "needSi": true,
+    "candidateSiUrls": [
+      "https://onlinelibrary.wiley.com/action/downloadSupplement?doi=10.1002%2Fadfm.79063&file=..."
+    ]
+  }
+  ```
+
+### 2. 服务端响应格式（支持以下任意一种）
+
+#### 方式 A：返回 JSON（推荐，支持单次同时返回正文与多个 SI，可传下载 URL 或 Base64）
+```json
+{
+  "ok": true,
+  "fullText": {
+    "url": "/files/10.1002_adfm.79063_main.pdf",
+    "base64": null,
+    "title": "Full Text PDF"
+  },
+  "si": [
+    {
+      "url": "/files/10.1002_adfm.79063_si.pdf",
+      "base64": null,
+      "ext": "pdf",
+      "title": "Supporting Information PDF"
+    }
+  ]
+}
+```
+> - `url` 支持相对路径（插件会自动基于服务端地址解析并携带相同的鉴权 Header 下载）；
+> - 也支持简写字段：`fullTextUrl`、`fullTextBase64`、`siUrl`、`siUrls`、`siBase64`；
+> - 若服务端返回的 SI 是 `.docx` / `.doc`，Zotero 客户端下载后仍会自动在本地静默转换为 PDF！
+
+#### 方式 B：直接返回 PDF / Word 二进制流
+- `Content-Type: application/pdf`（或以 `%PDF-` / `PK` 文件头开头的二进制流）
+- 可选响应头 `X-Attachment-Type: fulltext` 或 `X-Attachment-Type: si`。
+
+### 3. 服务端健康检查接口（用于设置页「测试服务连接」按钮）
+- `GET /api/v1/health`（或 `/health`、`/ping`），返回任意 `200 OK` 即可。
+
+### 4. Python FastAPI 服务端最小脚手架示例
+```python
+from fastapi import FastAPI, Header, HTTPException
+from pydantic import BaseModel
+from typing import List, Optional
+
+app = FastAPI(title="Zotero SI Remote Fallback Server")
+
+class FetchRequest(BaseModel):
+    doi: str = ""
+    url: str = ""
+    title: str = ""
+    publicationTitle: str = ""
+    publisher: str = ""
+    needFullText: bool = False
+    needSi: bool = True
+    candidateSiUrls: List[str] = []
+
+@app.get("/api/v1/health")
+async def health():
+    return {"ok": True, "service": "zotero-si-fallback"}
+
+@app.post("/api/v1/fetch")
+async def fetch_paper(req: FetchRequest, x_api_key: Optional[str] = Header(default=None)):
+    result = {"ok": True, "fullText": None, "si": []}
+    # TODO: 在有校园网/订阅权限的服务器或代理节点上根据 req.doi / req.url / req.candidateSiUrls 下载文件
+    # 并将文件通过静态路由返回 URL 或直接编码为 base64 返回
+    return result
+```
+
 ---
 
 ## 🛠️ 常见问题

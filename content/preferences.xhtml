@@ -29,6 +29,63 @@
   </groupbox>
 
   <groupbox>
+    <label><html:h2 data-l10n-id="siautoattach-pref-merge-title"/></label>
+    <checkbox id="siautoattach-autoMergePdf"
+              preference="extensions.zotero.siautoattach.autoMergePdf"
+              data-l10n-id="siautoattach-pref-auto-merge"
+              native="true"/>
+    <hbox align="center" style="margin-left: 24px; margin-top: 4px; gap: 8px;">
+      <label data-l10n-id="siautoattach-pref-merge-mode-label" control="siautoattach-mergeMode"/>
+      <menulist id="siautoattach-mergeMode"
+                preference="extensions.zotero.siautoattach.mergeMode"
+                native="true">
+        <menupopup>
+          <menuitem value="separate" data-l10n-id="siautoattach-pref-merge-mode-separate"/>
+          <menuitem value="append_keep_si" data-l10n-id="siautoattach-pref-merge-mode-append"/>
+          <menuitem value="single" data-l10n-id="siautoattach-pref-merge-mode-single"/>
+        </menupopup>
+      </menulist>
+    </hbox>
+    <description style="margin-left: 24px; margin-top: 4px; color: var(--fill-secondary); font-size: 0.9em;" data-l10n-id="siautoattach-pref-merge-help"/>
+  </groupbox>
+
+  <groupbox>
+    <label><html:h2 data-l10n-id="siautoattach-pref-remote-title"/></label>
+    <checkbox id="siautoattach-remoteFallbackEnabled"
+              preference="extensions.zotero.siautoattach.remoteFallbackEnabled"
+              data-l10n-id="siautoattach-pref-remote-enabled"
+              native="true"/>
+    <checkbox id="siautoattach-remoteFetchFullText"
+              preference="extensions.zotero.siautoattach.remoteFetchFullText"
+              data-l10n-id="siautoattach-pref-remote-fulltext"
+              native="true"/>
+    <checkbox id="siautoattach-remoteAutoTriggerOnSave"
+              preference="extensions.zotero.siautoattach.remoteAutoTriggerOnSave"
+              data-l10n-id="siautoattach-pref-remote-autosave"
+              native="true"/>
+    <hbox align="center" style="margin-left: 24px; margin-top: 4px; gap: 8px;">
+      <label data-l10n-id="siautoattach-pref-remote-url-label" control="siautoattach-remoteServerUrl"/>
+      <html:input id="siautoattach-remoteServerUrl"
+                  type="text"
+                  preference="extensions.zotero.siautoattach.remoteServerUrl"
+                  placeholder="http://127.0.0.1:8090/api/v1/fetch"
+                  style="width: 340px;"/>
+      <button id="siautoattach-btn-test-remote"
+              label="测试服务连接"
+              oncommand="Zotero.SIAutoAttach.onPrefsTestRemote(window)"/>
+    </hbox>
+    <hbox align="center" style="margin-left: 24px; margin-top: 4px; gap: 8px;">
+      <label data-l10n-id="siautoattach-pref-remote-key-label" control="siautoattach-remoteApiKey"/>
+      <html:input id="siautoattach-remoteApiKey"
+                  type="password"
+                  preference="extensions.zotero.siautoattach.remoteApiKey"
+                  placeholder="可选 Bearer Token / X-API-Key"
+                  style="width: 240px;"/>
+    </hbox>
+    <description id="siautoattach-remote-status-text" style="margin-left: 24px; margin-top: 4px; color: var(--fill-secondary); font-size: 0.9em;" data-l10n-id="siautoattach-pref-remote-help"/>
+  </groupbox>
+
+  <groupbox>
     <label><html:h2 data-l10n-id="siautoattach-pref-word-title"/></label>
     <checkbox id="siautoattach-convertDocxToPdf"
               preference="extensions.zotero.siautoattach.convertDocxToPdf"

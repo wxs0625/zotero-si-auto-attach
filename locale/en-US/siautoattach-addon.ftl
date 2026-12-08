@@ -3,6 +3,8 @@ siautoattach-menuitem-fetch =
     .label = Fetch Supporting Information PDF{ $reason }
 siautoattach-menuitem-convert =
     .label = Convert Word SI to PDF{ $reason }
+siautoattach-menuitem-merge =
+    .label = Merge Full Text & SI PDF{ $reason }
 
 siautoattach-pref-general-title = General
 siautoattach-pref-enabled =
@@ -16,6 +18,29 @@ siautoattach-pref-exclude-non-si =
     .label = Filter out non-SI files (Peer Review, Reporting Summary, videos/spreadsheets, ScienceDirect merged duplicate)
 siautoattach-pref-open-version-new-tab =
     .label = Open switched PDF versions in a new tab by default (keeps current PDF open; Shift+click to replace)
+
+siautoattach-pref-merge-title = Merge Full Text & SI PDF (for AI Chat)
+siautoattach-pref-auto-merge =
+    .label = Automatically merge Full Text PDF and Supporting Information PDF after saving or backfilling
+siautoattach-pref-merge-mode-label = Merge output mode:
+siautoattach-pref-merge-mode-separate =
+    .label = Create a separate "Full Text + SI PDF" attachment (keep original Full Text and SI)
+siautoattach-pref-merge-mode-append =
+    .label = Append SI directly to "Full Text PDF" (keep standalone SI; best for Zotero GPT & AI plugins)
+siautoattach-pref-merge-mode-single =
+    .label = Keep only a single merged "Full Text PDF" (remove standalone SI after merging)
+siautoattach-pref-merge-help = You can also right-click any item(s) and choose "Merge Full Text & SI PDF" at any time.
+
+siautoattach-pref-remote-title = Remote Fallback Download Service (When Local Network Lacks Access)
+siautoattach-pref-remote-enabled =
+    .label = Call remote server API when local network lacks permission to download Full Text or SI (401/403/paywall)
+siautoattach-pref-remote-fulltext =
+    .label = Also fetch missing Full Text PDF via remote server
+siautoattach-pref-remote-autosave =
+    .label = Automatically trigger remote fallback in background when newly saved items are missing PDFs
+siautoattach-pref-remote-url-label = Server endpoint URL:
+siautoattach-pref-remote-key-label = API Key / Token (optional):
+siautoattach-pref-remote-help = Protocol: POST JSON { doi, url, title, publisher, needFullText, needSi, candidateSiUrls }, accepts JSON (url/base64) or binary PDF stream.
 
 siautoattach-pref-word-title = Word (.docx / .doc) to PDF Conversion
 siautoattach-pref-convert-docx =

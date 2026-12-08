@@ -43,6 +43,13 @@ Zotero.SIAutoAttach = (function () {
 		convertDocxToPdf: true,
 		redIconPreview: true,
 		converterPort: 23120,
+		autoMergePdf: false,
+		mergeMode: "separate",
+		remoteFallbackEnabled: false,
+		remoteServerUrl: "http://127.0.0.1:8090/api/v1/fetch",
+		remoteApiKey: "",
+		remoteFetchFullText: true,
+		remoteAutoTriggerOnSave: true,
 		pub_wiley: true,
 		pub_acs: true,
 		pub_rsc: true,
@@ -81,6 +88,8 @@ Zotero.SIAutoAttach = (function () {
 	let _activeBatch = null;
 	let _viewerLockChain = Promise.resolve();
 	let _wordConvertLockChain = Promise.resolve();
+	let _pdfMergerEngine = null;
+	const _postSaveInflight = new Set();
 
 	function getPref(key) {
 		const val = Zotero.Prefs.get(PREF_PREFIX + key);
@@ -773,7 +782,11 @@ Zotero.SIAutoAttach = (function () {
 	}
 
 	function syncAttachmentObserver() {
-		const needObserver = !!getPref("enabled") && !!getPref("convertDocxToPdf");
+		const needObserver = !!getPref("enabled") && (
+			!!getPref("convertDocxToPdf")
+			|| !!getPref("autoMergePdf")
+			|| (!!getPref("remoteFallbackEnabled") && !!getPref("remoteAutoTriggerOnSave"))
+		);
 		if (needObserver && !_notifierID) {
 			_notifierID = Zotero.Notifier.registerObserver({
 				notify: async function (event, type, ids) {
@@ -783,9 +796,20 @@ Zotero.SIAutoAttach = (function () {
 						const obj = Zotero.Items.get(id);
 						if (!obj) continue;
 						if (obj.isAttachment && obj.isAttachment()) {
-							Zotero.Promise.delay(600).then(() => convertDocxAttachment(obj, false));
+							if (getPref("convertDocxToPdf")) {
+								Zotero.Promise.delay(600).then(() => convertDocxAttachment(obj, false));
+							}
+							if (obj.parentItemID) {
+								const parent = Zotero.Items.get(obj.parentItemID);
+								if (parent && parent.isRegularItem?.()) {
+									void schedulePostSaveWork(parent);
+								}
+							}
 						} else if (obj.isRegularItem && obj.isRegularItem()) {
-							scanParentForDocxSi(obj, false);
+							if (getPref("convertDocxToPdf")) {
+								void scanParentForDocxSi(obj, false);
+							}
+							void schedulePostSaveWork(obj);
 						}
 					}
 				}
@@ -1447,6 +1471,671 @@ Zotero.SIAutoAttach = (function () {
 		}
 	}
 
+	function isSiTitleOrName(title, filePath) {
+		const t = String(title || "").trim();
+		const f = String(filePath || "").trim();
+		if (/^Full Text \+ SI PDF$/i.test(t)) return false;
+		return /Supporting Information|Supplemental Information|Supplementary Information|\bSI\s*PDF\b|(?:^|[_\-\s])(?:MOESM\d+|mmc\d+|suppl?_\d+)/i.test(t + " " + f);
+	}
+
+	async function inspectItemAttachmentState(item) {
+		const state = {
+			hasMainPdf: false,
+			hasSi: false,
+			mainPdfAtt: null,
+			siPdfAtts: [],
+			mergedPdfAtt: null,
+			wordSiAtts: []
+		};
+		if (!item || !item.isRegularItem?.()) return state;
+
+		for (const id of item.getAttachments()) {
+			const att = Zotero.Items.get(id);
+			if (!att || att.deleted || !att.isAttachment?.()) continue;
+			const title = String(att.getField("title") || "").trim();
+			const fp = await att.getFilePathAsync();
+			if (!fp || !(await IOUtils.exists(fp))) continue;
+			let stat = null;
+			try { stat = await IOUtils.stat(fp); } catch (_) {}
+			if (!stat || stat.size < 500) continue;
+
+			if (/\.(docx?)$/i.test(fp)) {
+				state.wordSiAtts.push(att);
+				state.hasSi = true;
+				continue;
+			}
+
+			const isPdf = !!(att.isPDFAttachment?.() || /\.pdf$/i.test(fp));
+			if (!isPdf) continue;
+
+			if (/^Full Text \+ SI PDF$/i.test(title)) {
+				state.mergedPdfAtt = att;
+				state.hasSi = true;
+				continue;
+			}
+
+			if (isSiTitleOrName(title, PathUtils.filename(fp))) {
+				state.siPdfAtts.push(att);
+				state.hasSi = true;
+				continue;
+			}
+
+			if (!state.mainPdfAtt || /^Full Text PDF$/i.test(title)) {
+				state.mainPdfAtt = att;
+				state.hasMainPdf = true;
+			}
+		}
+
+		// Check if mainPdfAtt already has merged SI marker in its tail/outlines
+		if (state.mainPdfAtt && !state.hasSi) {
+			try {
+				const fp = await state.mainPdfAtt.getFilePathAsync();
+				const raw = await IOUtils.read(fp);
+				const txt = new TextDecoder("latin1").decode(raw);
+				if (txt.includes("Supporting Information [SI-Auto-Attach]")) {
+					state.hasSi = true;
+				}
+			} catch (_) {}
+		}
+
+		return state;
+	}
+
+	function canMergeItem(item) {
+		if (!item || !item.isRegularItem?.()) return false;
+		let hasMain = false;
+		let hasSi = false;
+		for (const id of item.getAttachments()) {
+			const att = Zotero.Items.get(id);
+			if (!att || att.deleted || !att.isAttachment?.()) continue;
+			const title = String(att.getField("title") || "").trim();
+			const fp = att.getFilePath() || "";
+			if (!fp) continue;
+			if (/^Full Text \+ SI PDF$/i.test(title)) continue;
+			if (/\.(docx?)$/i.test(fp)) {
+				hasSi = true;
+				continue;
+			}
+			if (att.isPDFAttachment?.() || /\.pdf$/i.test(fp)) {
+				if (isSiTitleOrName(title, fp)) hasSi = true;
+				else hasMain = true;
+			}
+		}
+		return hasMain && hasSi;
+	}
+
+	async function getPdfMergerEngine() {
+		if (_pdfMergerEngine) return _pdfMergerEngine;
+		const { NetUtil } = ChromeUtils.importESModule("resource://gre/modules/NetUtil.sys.mjs");
+		const workerCode = await new Promise((resolve, reject) => {
+			NetUtil.asyncFetch(
+				{ uri: "resource://zotero/document-worker/worker.js", loadUsingSystemPrincipal: true },
+				(inputStream, status) => {
+					if (!Components.isSuccessCode(status)) {
+						return reject(new Error("Failed to load Zotero document-worker: " + status));
+					}
+					try {
+						const avail = inputStream.available();
+						const raw = NetUtil.readInputStreamToString(inputStream, avail, { charset: "UTF-8" });
+						resolve(raw);
+					} catch (e) {
+						reject(e);
+					}
+				}
+			);
+		});
+
+		const target = "async function deletePages(buf, pageIndexes, password) {";
+		if (!workerCode.includes(target)) {
+			throw new Error("PDFAssembler anchor not found in document-worker");
+		}
+
+		const injected = `
+exports.__mergePDFBuffers = async function(buffers) {
+	let basePdf = new PDFAssembler();
+	await basePdf.init(buffers[0], "");
+	let baseStruct = await basePdf.getPDFStructure();
+	if (baseStruct["/Root"]?.["/Outlines"]?.["/Last"]?.["/Title"] === "(Supporting Information [SI-Auto-Attach])") {
+		return { alreadyMerged: true, bytes: null };
+	}
+	let mainKids = baseStruct["/Root"]?.["/Pages"]?.["/Kids"] || [];
+	let firstMainPage = mainKids[0];
+	let firstSiPage = null;
+	for (let i = 1; i < buffers.length; i++) {
+		let nextPdf = new PDFAssembler();
+		await nextPdf.init(buffers[i], "");
+		let nextStruct = await nextPdf.getPDFStructure();
+		let nextKids = nextStruct["/Root"]?.["/Pages"]?.["/Kids"] || [];
+		if (!firstSiPage && nextKids.length) firstSiPage = nextKids[0];
+		for (let page of nextKids) {
+			baseStruct["/Root"]["/Pages"]["/Kids"].push(page);
+		}
+	}
+	delete baseStruct["/Root"]["/PageLabels"];
+	try {
+		if (firstMainPage && firstSiPage) {
+			const existingOutlines = baseStruct["/Root"]["/Outlines"];
+			if (existingOutlines && existingOutlines["/Last"]) {
+				const siOutline = {
+					"/Title": "(Supporting Information [SI-Auto-Attach])",
+					"/Parent": existingOutlines,
+					"/Prev": existingOutlines["/Last"],
+					"/Dest": [firstSiPage, "/XYZ", null, null, null]
+				};
+				existingOutlines["/Last"]["/Next"] = siOutline;
+				existingOutlines["/Last"] = siOutline;
+				if (typeof existingOutlines["/Count"] === "number") {
+					existingOutlines["/Count"] += 1;
+				}
+			} else {
+				const outlines = { "/Type": "/Outlines", "/Count": 2 };
+				const mainOutline = {
+					"/Title": "(Full Text)",
+					"/Parent": outlines,
+					"/Dest": [firstMainPage, "/XYZ", null, null, null]
+				};
+				const siOutline = {
+					"/Title": "(Supporting Information [SI-Auto-Attach])",
+					"/Parent": outlines,
+					"/Prev": mainOutline,
+					"/Dest": [firstSiPage, "/XYZ", null, null, null]
+				};
+				mainOutline["/Next"] = siOutline;
+				outlines["/First"] = mainOutline;
+				outlines["/Last"] = siOutline;
+				baseStruct["/Root"]["/Outlines"] = outlines;
+			}
+		}
+	} catch (_) {}
+	const bytes = await basePdf.assemblePdf("Uint8Array");
+	return { alreadyMerged: false, bytes };
+};
+` + target;
+
+		const holder = {};
+		const fn = new Function("self", "exports", "module", "define", "PDFJSDev", workerCode.replace(target, injected));
+		fn(undefined, holder, undefined, undefined, { test: () => false, eval: () => ({}) });
+		_pdfMergerEngine = holder.__mergePDFBuffers;
+		return _pdfMergerEngine;
+	}
+
+	async function mergeItemMainAndSiPdf(parentItem, { modeOverride = null } = {}) {
+		if (!parentItem || !parentItem.isRegularItem?.()) return { status: "missing" };
+
+		// First convert any unconverted Word SI attachments to PDF so they can be merged
+		for (const id of parentItem.getAttachments()) {
+			const att = Zotero.Items.get(id);
+			if (!att || att.deleted || !att.isAttachment?.()) continue;
+			const fp = await att.getFilePathAsync();
+			if (fp && /\.(docx?)$/i.test(fp)) {
+				await convertDocxAttachment(att, true);
+			}
+		}
+
+		const state = await inspectItemAttachmentState(parentItem);
+		if (!state.mainPdfAtt || !state.siPdfAtts.length) {
+			return { status: "missing" };
+		}
+
+		const mode = modeOverride || String(getPref("mergeMode") || "separate");
+		const mainPath = await state.mainPdfAtt.getFilePathAsync();
+		if (!mainPath || !(await IOUtils.exists(mainPath))) return { status: "missing" };
+
+		const buffers = [await IOUtils.read(mainPath)];
+		for (const siAtt of state.siPdfAtts) {
+			const siPath = await siAtt.getFilePathAsync();
+			if (siPath && await IOUtils.exists(siPath)) {
+				buffers.push(await IOUtils.read(siPath));
+			}
+		}
+		if (buffers.length < 2) return { status: "missing" };
+
+		const merger = await getPdfMergerEngine();
+		const res = await merger(buffers);
+
+		if (mode === "separate") {
+			if (res.alreadyMerged) {
+				return { status: "already_merged" };
+			}
+			const jobDir = PathUtils.join(getCacheDir(), `merge_${parentItem.id}_${Date.now()}`);
+			await IOUtils.makeDirectory(jobDir, { ignoreExisting: true });
+			try {
+				const outPdf = PathUtils.join(jobDir, "Full Text + SI PDF.pdf");
+				await IOUtils.write(outPdf, res.bytes);
+				if (state.mergedPdfAtt) {
+					try { await state.mergedPdfAtt.eraseTx(); } catch (_) {}
+				}
+				await Zotero.Attachments.importFromFile({
+					file: outPdf,
+					parentItemID: parentItem.id,
+					libraryID: parentItem.libraryID,
+					title: "Full Text + SI PDF",
+					contentType: "application/pdf"
+				});
+				return { status: "merged" };
+			} finally {
+				try { await IOUtils.remove(jobDir, { recursive: true, ignoreAbsent: true }); } catch (_) {}
+			}
+		}
+
+		// mode === "append_keep_si" or "single"
+		if (res.alreadyMerged) {
+			if (mode === "single") {
+				for (const siAtt of state.siPdfAtts) {
+					try { await siAtt.eraseTx(); } catch (_) {}
+				}
+			}
+			return { status: "already_merged" };
+		}
+
+		await IOUtils.write(mainPath, res.bytes);
+		const storageDir = PathUtils.parent(mainPath);
+		for (const cacheFile of [".zotero-ft-cache", ".zotero-sdt-cache", ".zotero-ft-info"]) {
+			try {
+				await IOUtils.remove(PathUtils.join(storageDir, cacheFile), { ignoreAbsent: true });
+			} catch (_) {}
+		}
+		try {
+			await Zotero.Fulltext?.indexItems?.([state.mainPdfAtt.id], { force: true });
+		} catch (_) {}
+		try {
+			await Zotero.Notifier.trigger("modify", "item", [state.mainPdfAtt.id]);
+		} catch (_) {}
+
+		if (mode === "single") {
+			for (const siAtt of state.siPdfAtts) {
+				try { await siAtt.eraseTx(); } catch (_) {}
+			}
+		}
+		return { status: "merged" };
+	}
+
+	async function mergeSelectedItemsPdfs(items) {
+		const icon = `${_ctx.rootURI}content/icons/favicon.svg`;
+		const pw = new Zotero.ProgressWindow({ closeOnClick: true });
+		pw.changeHeadline("SI Auto-Attach 拼接正文与支撑文献");
+		const prog = new pw.ItemProgress(icon, `正在拼接 ${items.length} 篇文献的正文与 SI PDF...`);
+		pw.show();
+
+		let merged = 0;
+		let skipped = 0;
+		let missing = 0;
+
+		for (let i = 0; i < items.length; i++) {
+			const item = items[i];
+			try {
+				const shortTitle = String(item.getField("title") || "").slice(0, 24);
+				prog.setText(`正在拼接 (${i + 1}/${items.length})：${shortTitle}...`);
+				const res = await mergeItemMainAndSiPdf(item);
+				if (res.status === "merged") merged++;
+				else if (res.status === "already_merged") skipped++;
+				else missing++;
+			} catch (e) {
+				Zotero.logError(e);
+				missing++;
+			}
+			await Zotero.Promise.delay(20);
+		}
+
+		prog.setProgress(100);
+		prog.setText(`完成：已拼接 ${merged} · 已是合并版跳过 ${skipped} · 缺少正文或SI ${missing}`);
+		pw.startCloseTimer(4500);
+	}
+
+	function normalizeRemoteFetchEndpoint(rawUrl) {
+		const trimmed = String(rawUrl || "").trim();
+		if (!trimmed) return "";
+		try {
+			const u = new URL(trimmed);
+			if (!u.pathname || u.pathname === "/") {
+				u.pathname = "/api/v1/fetch";
+			}
+			return u.href;
+		} catch (_) {
+			return trimmed;
+		}
+	}
+
+	function buildRemoteAuthHeaders() {
+		const apiKey = String(getPref("remoteApiKey") || "").trim();
+		const headers = {};
+		if (apiKey) {
+			headers["Authorization"] = /^Bearer\s+/i.test(apiKey) ? apiKey : `Bearer ${apiKey}`;
+			headers["X-API-Key"] = apiKey.replace(/^Bearer\s+/i, "");
+		}
+		return headers;
+	}
+
+	function detectPublisherTag(url, doi) {
+		const s = (String(url || "") + " " + String(doi || "")).toLowerCase();
+		if (s.includes("wiley.com") || s.includes("10.1002/")) return "wiley";
+		if (s.includes("pubs.acs.org") || s.includes("10.1021/")) return "acs";
+		if (s.includes("rsc.org") || s.includes("10.1039/")) return "rsc";
+		if (s.includes("nature.com") || s.includes("10.1038/")) return "nature";
+		if (s.includes("springer.com") || s.includes("10.1007/")) return "springer";
+		if (s.includes("sciencedirect.com") || s.includes("elsevier.com") || s.includes("10.1016/")) return "elsevier";
+		if (s.includes("cell.com")) return "cell";
+		if (s.includes("science.org") || s.includes("10.1126/")) return "science";
+		return "unknown";
+	}
+
+	function decodeBase64ToBytes(b64) {
+		const cleaned = String(b64 || "").replace(/^data:[^;]+;base64,/i, "").replace(/\s+/g, "");
+		const binStr = atob(cleaned);
+		const out = new Uint8Array(binStr.length);
+		for (let i = 0; i < binStr.length; i++) {
+			out[i] = binStr.charCodeAt(i);
+		}
+		return out;
+	}
+
+	async function saveRemoteEntryToAttachment(item, entry, defaultTitle, baseEndpointUrl, { batchCtx = null, onProgress = null } = {}) {
+		if (!entry || batchCtx?.cancelled) return false;
+		const obj = typeof entry === "string" ? { url: entry } : entry;
+		const title = String(obj.title || defaultTitle || "Supporting Information PDF").trim();
+		const extHint = String(obj.ext || "").toLowerCase().replace(/^\./, "") || (
+			/\.docx(?:$|[?#])/i.test(obj.url || obj.filename || "") ? "docx" :
+			/\.doc(?:$|[?#])/i.test(obj.url || obj.filename || "") ? "doc" : "pdf"
+		);
+
+		let bytes = null;
+		if (obj.base64) {
+			try {
+				bytes = decodeBase64ToBytes(obj.base64);
+			} catch (e) {
+				Zotero.logError(e);
+			}
+		} else if (obj.url) {
+			let resolvedUrl = obj.url;
+			try {
+				resolvedUrl = new URL(obj.url, baseEndpointUrl).href;
+			} catch (_) {}
+
+			let sameOriginAsRemote = false;
+			try {
+				sameOriginAsRemote = new URL(resolvedUrl).origin === new URL(baseEndpointUrl).origin;
+			} catch (_) {}
+
+			const extraHeaders = sameOriginAsRemote ? buildRemoteAuthHeaders() : {};
+			let cancelFn = null;
+			try {
+				const xhr = await Zotero.HTTP.request("GET", resolvedUrl, {
+					responseType: "arraybuffer",
+					timeout: 180000,
+					successCodes: false,
+					headers: {
+						"Accept": "application/pdf,application/octet-stream,*/*;q=0.8",
+						...extraHeaders
+					},
+					cancellerReceiver: (fn) => {
+						cancelFn = fn;
+						batchCtx?.activeCancellers.add(fn);
+					},
+					requestObserver: (req) => {
+						try {
+							req.addEventListener("progress", (ev) => {
+								try { onProgress?.(ev.loaded, ev.lengthComputable ? ev.total : 0); } catch (_) {}
+							});
+						} catch (_) {}
+					}
+				});
+				if (xhr.status >= 200 && xhr.status < 400 && xhr.response) {
+					bytes = new Uint8Array(xhr.response);
+				}
+			} catch (e) {
+				Zotero.debug("SIAutoAttach remote file download failed: " + e);
+			} finally {
+				if (cancelFn) batchCtx?.activeCancellers.delete(cancelFn);
+			}
+		}
+
+		if (!bytes || bytes.byteLength < 500 || batchCtx?.cancelled) return false;
+		const kind = detectBinarySiKind(bytes, extHint);
+		if (!kind) return false;
+
+		const jobDir = PathUtils.join(getCacheDir(), `remote_${item.id}_${Date.now()}`);
+		await IOUtils.makeDirectory(jobDir, { ignoreExisting: true });
+		try {
+			if (kind === "pdf") {
+				const safeName = title.replace(/[\\/:*?"<>|]/g, "_") + ".pdf";
+				const pdfFile = PathUtils.join(jobDir, safeName);
+				await IOUtils.write(pdfFile, bytes);
+				await Zotero.Attachments.importFromFile({
+					file: pdfFile,
+					parentItemID: item.id,
+					libraryID: item.libraryID,
+					title,
+					contentType: "application/pdf"
+				});
+				return true;
+			}
+
+			if (kind === "docx" || kind === "doc") {
+				const srcFile = PathUtils.join(jobDir, `Supporting Information.${kind}`);
+				await IOUtils.write(srcFile, bytes);
+				if (getPref("convertDocxToPdf")) {
+					const outPdf = PathUtils.join(jobDir, "Supporting Information PDF.pdf");
+					try {
+						await runPsDocxToPdf(srcFile, outPdf);
+						if (await IOUtils.exists(outPdf)) {
+							await Zotero.Attachments.importFromFile({
+								file: outPdf,
+								parentItemID: item.id,
+								libraryID: item.libraryID,
+								title,
+								contentType: "application/pdf"
+							});
+							return true;
+						}
+					} catch (e) {
+						Zotero.logError(e);
+					}
+				}
+				await Zotero.Attachments.importFromFile({
+					file: srcFile,
+					parentItemID: item.id,
+					libraryID: item.libraryID,
+					title
+				});
+				return true;
+			}
+			return false;
+		} finally {
+			try { await IOUtils.remove(jobDir, { recursive: true, ignoreAbsent: true }); } catch (_) {}
+		}
+	}
+
+	async function fetchViaRemoteServer(item, { needFullText = false, needSi = true, candidateSiUrls = [], batchCtx = null, onProgress = null } = {}) {
+		if (batchCtx?.cancelled) return { fullTextAdded: false, siAdded: false };
+		if (!getPref("remoteFallbackEnabled")) return { fullTextAdded: false, siAdded: false };
+
+		const endpoint = normalizeRemoteFetchEndpoint(getPref("remoteServerUrl"));
+		if (!endpoint || !/^https?:\/\//i.test(endpoint)) {
+			return { fullTextAdded: false, siAdded: false };
+		}
+
+		const doi = String(item.getField("DOI") || "").trim();
+		const url = String(item.getField("url") || "").trim();
+		const title = String(item.getField("title") || "").trim();
+		const publicationTitle = String(item.getField("publicationTitle") || "").trim();
+		const payload = {
+			doi,
+			url,
+			title,
+			publicationTitle,
+			publisher: detectPublisherTag(url, doi),
+			needFullText: !!needFullText,
+			needSi: !!needSi,
+			candidateSiUrls: Array.isArray(candidateSiUrls) ? candidateSiUrls : []
+		};
+
+		let cancelFn = null;
+		let resp = null;
+		try {
+			resp = await Zotero.HTTP.request("POST", endpoint, {
+				body: JSON.stringify(payload),
+				responseType: "arraybuffer",
+				timeout: 180000,
+				successCodes: false,
+				headers: {
+					"Content-Type": "application/json",
+					"Accept": "application/json,application/pdf,application/octet-stream,*/*;q=0.8",
+					...buildRemoteAuthHeaders()
+				},
+				cancellerReceiver: (fn) => {
+					cancelFn = fn;
+					batchCtx?.activeCancellers.add(fn);
+				}
+			});
+		} catch (e) {
+			Zotero.debug("SIAutoAttach remote server request failed: " + e);
+			return { fullTextAdded: false, siAdded: false };
+		} finally {
+			if (cancelFn) batchCtx?.activeCancellers.delete(cancelFn);
+		}
+
+		if (!resp || resp.status < 200 || resp.status >= 400 || !resp.response || batchCtx?.cancelled) {
+			return { fullTextAdded: false, siAdded: false };
+		}
+
+		const rawBytes = new Uint8Array(resp.response);
+		if (!rawBytes.byteLength) return { fullTextAdded: false, siAdded: false };
+
+		const ct = String(resp.getResponseHeader?.("Content-Type") || "").toLowerCase();
+		const directBinKind = (!ct.includes("application/json") && !ct.includes("text/"))
+			? detectBinarySiKind(rawBytes, null)
+			: null;
+
+		// Case 1: Server returned binary PDF/Word stream directly
+		if (directBinKind) {
+			const attTypeHeader = String(resp.getResponseHeader?.("X-Attachment-Type") || "").toLowerCase();
+			const isFullText = attTypeHeader === "fulltext" || (needFullText && !needSi);
+			const defaultTitle = isFullText ? "Full Text PDF" : "Supporting Information PDF";
+			const jobDir = PathUtils.join(getCacheDir(), `remote_bin_${item.id}_${Date.now()}`);
+			await IOUtils.makeDirectory(jobDir, { ignoreExisting: true });
+			try {
+				if (directBinKind === "pdf") {
+					const pdfFile = PathUtils.join(jobDir, defaultTitle + ".pdf");
+					await IOUtils.write(pdfFile, rawBytes);
+					await Zotero.Attachments.importFromFile({
+						file: pdfFile,
+						parentItemID: item.id,
+						libraryID: item.libraryID,
+						title: defaultTitle,
+						contentType: "application/pdf"
+					});
+					return { fullTextAdded: isFullText, siAdded: !isFullText };
+				}
+				if (directBinKind === "docx" || directBinKind === "doc") {
+					const srcFile = PathUtils.join(jobDir, `Supporting Information.${directBinKind}`);
+					await IOUtils.write(srcFile, rawBytes);
+					if (getPref("convertDocxToPdf")) {
+						const outPdf = PathUtils.join(jobDir, defaultTitle + ".pdf");
+						await runPsDocxToPdf(srcFile, outPdf);
+						if (await IOUtils.exists(outPdf)) {
+							await Zotero.Attachments.importFromFile({
+								file: outPdf,
+								parentItemID: item.id,
+								libraryID: item.libraryID,
+								title: defaultTitle,
+								contentType: "application/pdf"
+							});
+							return { fullTextAdded: isFullText, siAdded: !isFullText };
+						}
+					}
+					await Zotero.Attachments.importFromFile({
+						file: srcFile,
+						parentItemID: item.id,
+						libraryID: item.libraryID,
+						title: defaultTitle
+					});
+					return { fullTextAdded: isFullText, siAdded: !isFullText };
+				}
+			} finally {
+				try { await IOUtils.remove(jobDir, { recursive: true, ignoreAbsent: true }); } catch (_) {}
+			}
+			return { fullTextAdded: false, siAdded: false };
+		}
+
+		// Case 2: Server returned JSON payload
+		let parsed = null;
+		try {
+			const jsonText = new TextDecoder("utf-8").decode(rawBytes);
+			parsed = JSON.parse(jsonText);
+		} catch (e) {
+			Zotero.debug("SIAutoAttach remote server invalid JSON: " + e);
+			return { fullTextAdded: false, siAdded: false };
+		}
+
+		const root = (parsed && typeof parsed.data === "object" && !Array.isArray(parsed.data)) ? parsed.data : parsed;
+		if (!root) return { fullTextAdded: false, siAdded: false };
+
+		let fullTextAdded = false;
+		let siAdded = false;
+
+		if (needFullText) {
+			const ftEntry = root.fullText || root.full_text
+				|| (root.fullTextUrl || root.full_text_url || root.pdfUrl ? { url: root.fullTextUrl || root.full_text_url || root.pdfUrl } : null)
+				|| (root.fullTextBase64 || root.full_text_base64 ? { base64: root.fullTextBase64 || root.full_text_base64 } : null);
+			if (ftEntry) {
+				fullTextAdded = await saveRemoteEntryToAttachment(item, ftEntry, "Full Text PDF", endpoint, { batchCtx, onProgress });
+			}
+		}
+
+		if (needSi) {
+			const rawSi = root.si || root.supportingInformation || root.supporting_information
+				|| root.siUrls || root.si_urls
+				|| (root.siUrl || root.si_url ? [root.siUrl || root.si_url] : null)
+				|| (root.siBase64 || root.si_base64 ? [{ base64: root.siBase64 || root.si_base64, ext: root.siExt || "pdf" }] : null);
+			const siList = Array.isArray(rawSi) ? rawSi : (rawSi ? [rawSi] : []);
+			let idx = 0;
+			for (const siEntry of siList) {
+				idx++;
+				const defaultTitle = idx === 1 ? "Supporting Information PDF" : `Supporting Information PDF (${idx})`;
+				const ok = await saveRemoteEntryToAttachment(item, siEntry, defaultTitle, endpoint, { batchCtx, onProgress });
+				if (ok) siAdded = true;
+			}
+		}
+
+		return { fullTextAdded, siAdded };
+	}
+
+	async function schedulePostSaveWork(parentItem) {
+		if (!parentItem || !parentItem.isRegularItem?.()) return;
+		const pid = parentItem.id;
+		if (!pid || _postSaveInflight.has(pid)) return;
+		_postSaveInflight.add(pid);
+
+		try {
+			// Allow Zotero Connector's own attachment download & any Word-to-PDF conversion to settle first
+			await Zotero.Promise.delay(8500);
+			if (parentItem.deleted) return;
+
+			let state = await inspectItemAttachmentState(parentItem);
+
+			const wantRemote = !!getPref("enabled") && !!getPref("remoteFallbackEnabled") && !!getPref("remoteAutoTriggerOnSave");
+			if (wantRemote && canFetchItem(parentItem)) {
+				const needFullText = !state.hasMainPdf && !!getPref("remoteFetchFullText");
+				const needSi = !state.hasSi && !!getPref("includeSi");
+				if (needFullText || needSi) {
+					await fetchViaRemoteServer(parentItem, {
+						needFullText,
+						needSi
+					});
+					state = await inspectItemAttachmentState(parentItem);
+				}
+			}
+
+			if (getPref("enabled") && getPref("autoMergePdf") && state.mainPdfAtt && state.siPdfAtts.length) {
+				await mergeItemMainAndSiPdf(parentItem);
+			}
+		} catch (e) {
+			Zotero.logError(e);
+		} finally {
+			_postSaveInflight.delete(pid);
+		}
+	}
+
 	function cancelActiveBatch() {
 		if (!_activeBatch) return false;
 		_activeBatch.cancelled = true;
@@ -1495,11 +2184,15 @@ Zotero.SIAutoAttach = (function () {
 		const processOne = async (item) => {
 			if (batchCtx.cancelled) return;
 			try {
-				const existingHasSi = item.getAttachments().some(id => {
-					const a = Zotero.Items.get(id);
-					return a && !a.deleted && /Supporting Information/i.test(a.getField("title") || "");
-				});
-				if (existingHasSi) {
+				const attState = await inspectItemAttachmentState(item);
+				const remoteEnabled = !!getPref("remoteFallbackEnabled") && Boolean(normalizeRemoteFetchEndpoint(getPref("remoteServerUrl")));
+				const needFullText = !attState.hasMainPdf && remoteEnabled && !!getPref("remoteFetchFullText");
+				const needSi = !attState.hasSi;
+
+				if (!needSi && !needFullText) {
+					if (getPref("autoMergePdf") && attState.mainPdfAtt && attState.siPdfAtts.length) {
+						await mergeItemMainAndSiPdf(item);
+					}
 					batchCtx.skipped++;
 					return;
 				}
@@ -1522,14 +2215,14 @@ Zotero.SIAutoAttach = (function () {
 
 				let pageUrl = startUrl;
 				let candidates = [];
-				const snap = await readLocalSnapshotHtml(item);
+				const snap = needSi ? await readLocalSnapshotHtml(item) : null;
 				if (snap) {
 					pageUrl = snap.url || startUrl;
 					candidates = extractSiCandidatesFromHtml(snap.html, pageUrl);
 				}
 
 				// Fast path for Elsevier / Cell Press / Joule / ScienceDirect via public ars.els-cdn.com PII CDN
-				if (!candidates.length && !batchCtx.cancelled) {
+				if (needSi && !candidates.length && !batchCtx.cancelled) {
 					const pii = extractElsevierPii(pageUrl) || extractElsevierPii(itemUrl);
 					if (pii) {
 						const allowWord = !!getPref("convertDocxToPdf");
@@ -1546,7 +2239,7 @@ Zotero.SIAutoAttach = (function () {
 
 				const isWiley = /onlinelibrary\.wiley\.com/i.test(pageUrl) || /^10\.1002\//i.test(doi);
 
-				if (!candidates.length && isWiley && !batchCtx.cancelled) {
+				if (needSi && !candidates.length && isWiley && !batchCtx.cancelled) {
 					const supplUrl = extractWileySupplUrl(snap?.html || "", pageUrl, doi);
 					if (supplUrl) {
 						const subPage = await fetchHtmlForItem(supplUrl, { allowViewer: false, xhr: true, referer: pageUrl, batchCtx });
@@ -1570,7 +2263,7 @@ Zotero.SIAutoAttach = (function () {
 					}
 				}
 
-				if (!candidates.length && !isWiley && !batchCtx.cancelled) {
+				if (needSi && !candidates.length && !isWiley && !batchCtx.cancelled) {
 					const page = await fetchHtmlForItem(startUrl, { allowViewer: true, onNeedViewer, batchCtx });
 					if (page) {
 						pageUrl = page.url || startUrl;
@@ -1588,7 +2281,7 @@ Zotero.SIAutoAttach = (function () {
 				}
 
 				// Fallback for Nature / Nature Portfolio articles when www.nature.com HTML timed out
-				if (!candidates.length && !batchCtx.cancelled && (/nature\.com/i.test(pageUrl) || /^10\.1038\//i.test(doi))) {
+				if (needSi && !candidates.length && !batchCtx.cancelled && (/nature\.com/i.test(pageUrl) || /^10\.1038\//i.test(doi))) {
 					const natCdn = buildNatureCdnUrl(doi, pageUrl);
 					if (natCdn) {
 						const probe = await probeDirectUrl(natCdn, "pdf", batchCtx);
@@ -1596,30 +2289,56 @@ Zotero.SIAutoAttach = (function () {
 					}
 				}
 
-				if (!candidates.length || batchCtx.cancelled) {
-					if (!batchCtx.cancelled) batchCtx.failed++;
-					return;
-				}
+				if (batchCtx.cancelled) return;
 
 				let lastUiUpdate = 0;
-				const ok = await downloadAndAttachSi(item, candidates[0], pageUrl, {
-					batchCtx,
-					onProgress: (loaded, totalBytes) => {
-						const now = Date.now();
-						if (now - lastUiUpdate < 600) return;
-						lastUiUpdate = now;
-						const mb = (loaded / (1024 * 1024)).toFixed(1);
-						if (totalBytes > 0) {
-							const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
-							const dlPct = Math.min(100, Math.round((loaded / totalBytes) * 100));
-							refreshProgress(`下载 ${shortTitle} ${dlPct}% (${mb}/${totMb}MB)`);
-						} else {
-							refreshProgress(`下载 ${shortTitle} (${mb}MB)`);
-						}
+				const makeProgressCb = (prefixLabel) => (loaded, totalBytes) => {
+					const now = Date.now();
+					if (now - lastUiUpdate < 600) return;
+					lastUiUpdate = now;
+					const mb = (loaded / (1024 * 1024)).toFixed(1);
+					if (totalBytes > 0) {
+						const totMb = (totalBytes / (1024 * 1024)).toFixed(1);
+						const dlPct = Math.min(100, Math.round((loaded / totalBytes) * 100));
+						refreshProgress(`${prefixLabel} ${shortTitle} ${dlPct}% (${mb}/${totMb}MB)`);
+					} else {
+						refreshProgress(`${prefixLabel} ${shortTitle} (${mb}MB)`);
 					}
-				});
+				};
+
+				let siOk = !needSi;
+				if (needSi && candidates.length) {
+					siOk = await downloadAndAttachSi(item, candidates[0], pageUrl, {
+						batchCtx,
+						onProgress: makeProgressCb("下载")
+					});
+				}
+
+				let fullTextOk = !needFullText;
+				if (!batchCtx.cancelled && remoteEnabled && (!siOk || !fullTextOk)) {
+					refreshProgress(`远程服务兜底下载：${shortTitle}...`);
+					const remoteRes = await fetchViaRemoteServer(item, {
+						needFullText: !fullTextOk,
+						needSi: !siOk,
+						candidateSiUrls: candidates.map(c => c.url),
+						batchCtx,
+						onProgress: makeProgressCb("远程下载")
+					});
+					if (remoteRes.siAdded) siOk = true;
+					if (remoteRes.fullTextAdded) fullTextOk = true;
+				}
+
+				const anyAdded = (needSi && siOk) || (needFullText && fullTextOk);
+				if (!batchCtx.cancelled && getPref("autoMergePdf")) {
+					const afterState = await inspectItemAttachmentState(item);
+					if (afterState.mainPdfAtt && afterState.siPdfAtts.length) {
+						refreshProgress(`拼接正文与 SI：${shortTitle}...`);
+						await mergeItemMainAndSiPdf(item);
+					}
+				}
+
 				if (!batchCtx.cancelled) {
-					if (ok) batchCtx.added++;
+					if (anyAdded) batchCtx.added++;
 					else batchCtx.failed++;
 				}
 			} catch (e) {
@@ -1728,6 +2447,26 @@ Zotero.SIAutoAttach = (function () {
 					},
 					onCommand: (_event, context) => {
 						void convertSelectedWordSi(context.items || []);
+					}
+				},
+				{
+					menuType: "menuitem",
+					l10nID: "siautoattach-menuitem-merge",
+					l10nArgs: JSON.stringify({ reason: "" }),
+					icon: `${_ctx.rootURI}content/icons/favicon.svg`,
+					onShowing: (_event, context) => {
+						const parents = resolveParents(context.items || []);
+						const mergeable = parents.filter(canMergeItem);
+						let reason = "";
+						if (!parents.length) reason = "（请先选择文献）";
+						else if (!mergeable.length) reason = "（需同时有正文与 SI）";
+						else if (mergeable.length > 1) reason = `（${mergeable.length} 篇）`;
+						context.setEnabled(mergeable.length > 0);
+						context.setL10nArgs(JSON.stringify({ reason }));
+					},
+					onCommand: (_event, context) => {
+						const parents = resolveParents(context.items || []).filter(canMergeItem);
+						if (parents.length) void mergeSelectedItemsPdfs(parents);
 					}
 				}
 			]
@@ -1984,7 +2723,11 @@ Zotero.SIAutoAttach = (function () {
 					syncSnapshotPref();
 					return;
 				}
-				if (k === "openVersionInNewTab") {
+				if (k === "openVersionInNewTab" || k === "mergeMode" || k === "remoteServerUrl" || k === "remoteApiKey" || k === "remoteFetchFullText") {
+					return;
+				}
+				if (k === "autoMergePdf" || k === "remoteFallbackEnabled" || k === "remoteAutoTriggerOnSave") {
+					syncAttachmentObserver();
 					return;
 				}
 				await syncTranslator(false);
@@ -2094,6 +2837,46 @@ Zotero.SIAutoAttach = (function () {
 
 		onPrefsLoad(win) {
 			void updatePrefsStatus(win);
+		},
+
+		async onPrefsTestRemote(win) {
+			const el = win?.document?.getElementById("siautoattach-remote-status-text");
+			const inputVal = win?.document?.getElementById("siautoattach-remoteServerUrl")?.value;
+			const rawUrl = (inputVal !== undefined ? inputVal : getPref("remoteServerUrl")) || "";
+			const endpoint = normalizeRemoteFetchEndpoint(rawUrl);
+			if (!endpoint || !/^https?:\/\//i.test(endpoint)) {
+				if (el) el.textContent = "❌ 请先填写有效的远程服务接口地址（http:// 或 https://）";
+				return;
+			}
+			if (el) el.textContent = `正在测试连接 ${endpoint} ...`;
+
+			const probeUrls = [];
+			try {
+				const u = new URL(endpoint);
+				probeUrls.push(`${u.origin}/api/v1/health`);
+				probeUrls.push(`${u.origin}/health`);
+				probeUrls.push(`${u.origin}/ping`);
+			} catch (_) {}
+			if (!probeUrls.includes(endpoint)) probeUrls.push(endpoint);
+
+			for (const probeUrl of probeUrls) {
+				try {
+					const resp = await Zotero.HTTP.request("GET", probeUrl, {
+						timeout: 6000,
+						successCodes: false,
+						headers: buildRemoteAuthHeaders()
+					});
+					if (resp.status >= 200 && resp.status < 500) {
+						if (el) {
+							el.textContent = `✅ 远程服务连接成功（${probeUrl} 返回 HTTP ${resp.status}），下载接口：${endpoint}`;
+						}
+						return;
+					}
+				} catch (_) {}
+			}
+			if (el) {
+				el.textContent = `⚠️ 暂未连接到远程服务（${endpoint}），请确认服务端已启动且端口可访问。`;
+			}
 		},
 
 		async onPrefsRefresh(win) {
