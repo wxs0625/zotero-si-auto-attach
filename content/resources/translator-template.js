@@ -471,23 +471,96 @@ async function findSupportingInfoPDFs(route, doc, url) {
 	}
 }
 
-async function prepareSupportingInfoAttachments(siList, pageUrl) {
-	if (!siList || !siList.length) return [];
-	const port = parseInt(SIA_CONFIG.converterPort, 10) || 23120;
-	const localConverter = 'http://127.0.0.1:' + port;
-	const needDocxConvert = SIA_CONFIG.convertDocxToPdf && SIA_CONFIG.redIconPreview
-		&& siList.some(si => si.ext === 'docx' || si.ext === 'doc');
-	let converterAlive = false;
-
-	if (needDocxConvert) {
+function extractDoiFromDoc(doc, url) {
+	const metaVals = getMetaValues(doc, ['citation_doi', 'dc.identifier', 'DC.Identifier', 'prism.doi']);
+	for (const v of metaVals) {
+		const cleaned = v.replace(/^doi:\s*/i, '').trim();
+		const m = cleaned.match(/(10\.\d{4,9}\/[^\s?#&]+)/i);
+		if (m) return m[1];
+	}
+	const urlMatch = String(url || '').match(/(10\.\d{4,9}\/[^\s?#&]+)/i);
+	if (urlMatch) {
 		try {
-			const ping = await requestText(localConverter + '/ping');
-			converterAlive = !!(ping && ping.includes('ok'));
+			return decodeURIComponent(urlMatch[1]).replace(/\/(?:full|abs|abstract|pdf|epdf|meta)$/i, '');
 		}
 		catch (e) {
-			converterAlive = false;
+			return urlMatch[1];
 		}
 	}
+	if (doc && doc.querySelector) {
+		const doiEl = doc.querySelector('a[href*="doi.org/10."]');
+		if (doiEl) {
+			const m = (doiEl.getAttribute('href') || '').match(/(10\.\d{4,9}\/[^\s?#&]+)/i);
+			if (m) return decodeURIComponent(m[1]);
+		}
+	}
+	return '';
+}
+
+function isPagePaywalledForFullText(doc, url, route) {
+	if (!doc || !route) return false;
+	if (/[?&]redirectedFrom=(?:fulltext|pdf)/i.test(url)) return true;
+
+	if (route.publisher === 'silverchair') {
+		return !doc.querySelector('a.article-pdfLink, a#pdf-link');
+	}
+	if (route.publisher === 'nature' || route.publisher === 'springer') {
+		const hasDl = !!doc.querySelector('a[data-test="download-article-link"], .c-pdf-download__link');
+		const hasPaywall = !!doc.querySelector('#access-options, [data-test="access-options"], .c-article-access-provider, a[href*="wayf.springernature.com"]');
+		return !hasDl && hasPaywall;
+	}
+	if (route.publisher === 'sciencedirect' || route.publisher === 'cell') {
+		const hasDl = !!doc.querySelector('a.ViewPdf, .pdf-download-btn-link, a[href*="/pdfft"]');
+		const hasPaywall = !!doc.querySelector('.PurchaseButton, .access-buttons, [class*="GetAccess"]');
+		return !hasDl && hasPaywall;
+	}
+	if (route.publisher === 'wiley') {
+		const hasPdfBtn = !!doc.querySelector('a.pdf-download, a[href*="/doi/epdf/"], a[href*="/doi/pdfdirect/"]');
+		const hasOpen = !!doc.querySelector('.open-access, .free-access');
+		const hasPurchase = !!doc.querySelector('.coolBar__ctrl--purchase, a[href*="/action/ssostart"], .article-access, .get-access, .access-denied');
+		return !hasPdfBtn && !hasOpen && hasPurchase;
+	}
+	if (route.publisher === 'acs-atypon' || route.publisher === 'science') {
+		const hasPdfBtn = !!doc.querySelector('a[href*="/doi/pdf/"], a[href*="/doi/epdf/"], a.article-pdfLink');
+		const hasPaywall = !!doc.querySelector('.article_header-access-denied, .purchase-link, .get-access, [class*="access-denied"]');
+		return !hasPdfBtn && hasPaywall;
+	}
+	return false;
+}
+
+async function queryLocalServerState() {
+	const port = parseInt(SIA_CONFIG.converterPort, 10) || 23120;
+	const localBase = 'http://127.0.0.1:' + port;
+	try {
+		const pingText = await requestText(localBase + '/ping');
+		if (!pingText) return { alive: false, baseUrl: localBase };
+		const data = JSON.parse(pingText);
+		return {
+			alive: !!(data && data.ok),
+			baseUrl: localBase,
+			remoteFallbackEnabled: data.remoteFallbackEnabled !== undefined
+				? !!data.remoteFallbackEnabled
+				: !!SIA_CONFIG.remoteFallbackEnabled,
+			remoteFetchFullText: data.remoteFetchFullText !== undefined
+				? !!data.remoteFetchFullText
+				: (SIA_CONFIG.remoteFetchFullText !== false)
+		};
+	}
+	catch (e) {
+		return {
+			alive: false,
+			baseUrl: localBase,
+			remoteFallbackEnabled: !!SIA_CONFIG.remoteFallbackEnabled,
+			remoteFetchFullText: SIA_CONFIG.remoteFetchFullText !== false
+		};
+	}
+}
+
+async function prepareSupportingInfoAttachments(siList, pageUrl, localSrv) {
+	if (!siList || !siList.length) return [];
+	const srv = localSrv || await queryLocalServerState();
+	const needDocxConvert = SIA_CONFIG.convertDocxToPdf && SIA_CONFIG.redIconPreview
+		&& siList.some(si => si.ext === 'docx' || si.ext === 'doc');
 
 	const prepared = [];
 	for (const si of siList) {
@@ -502,9 +575,9 @@ async function prepareSupportingInfoAttachments(siList, pageUrl) {
 		}
 
 		let useLocalPdf = false;
-		if (converterAlive) {
+		if (needDocxConvert && srv.alive) {
 			try {
-				const prepUrl = `${localConverter}/prepare?url=${encodeURIComponent(si.url)}&ref=${encodeURIComponent(pageUrl)}&ext=${encodeURIComponent(si.ext)}`;
+				const prepUrl = `${srv.baseUrl}/prepare?url=${encodeURIComponent(si.url)}&ref=${encodeURIComponent(pageUrl)}&ext=${encodeURIComponent(si.ext)}`;
 				const respText = await requestText(prepUrl);
 				const parsed = respText ? JSON.parse(respText) : null;
 				useLocalPdf = !!(parsed && parsed.ready);
@@ -515,7 +588,7 @@ async function prepareSupportingInfoAttachments(siList, pageUrl) {
 		}
 
 		if (useLocalPdf) {
-			const convUrl = `${localConverter}/docx2pdf?url=${encodeURIComponent(si.url)}&ref=${encodeURIComponent(pageUrl)}&ext=${encodeURIComponent(si.ext)}`;
+			const convUrl = `${srv.baseUrl}/docx2pdf?url=${encodeURIComponent(si.url)}&ref=${encodeURIComponent(pageUrl)}&ext=${encodeURIComponent(si.ext)}`;
 			prepared.push({
 				url: convUrl,
 				rawUrl: si.url,
@@ -533,6 +606,64 @@ async function prepareSupportingInfoAttachments(siList, pageUrl) {
 		}
 	}
 	return prepared;
+}
+
+function hasMainPdfInAttachments(item, preparedList) {
+	if (!item || !Array.isArray(item.attachments)) return false;
+	const siUrls = new Set(
+		(preparedList || [])
+			.flatMap(si => [si && si.url ? normalizeUrlForDedup(si.url) : null, si && si.rawUrl ? normalizeUrlForDedup(si.rawUrl) : null])
+			.filter(Boolean)
+	);
+	for (const att of item.attachments) {
+		if (!att || att.document) continue;
+		const isPdf = att.mimeType === 'application/pdf' || /\.pdf(?:$|[?#])/i.test(att.url || '');
+		if (!isPdf) continue;
+		if (/Supporting Information|Supplemental|Supplementary/i.test(att.title || '')) continue;
+		const key = att.url ? normalizeUrlForDedup(att.url) : '';
+		if (key && siUrls.has(key)) continue;
+		return true;
+	}
+	return false;
+}
+
+function ensureRemoteFullTextAttachment(item, preparedList, remoteCtx) {
+	if (!remoteCtx || !remoteCtx.alive || !remoteCtx.remoteFallbackEnabled || !remoteCtx.remoteFetchFullText) {
+		return;
+	}
+	if (!Array.isArray(item.attachments)) item.attachments = [];
+
+	const hasMain = hasMainPdfInAttachments(item, preparedList);
+	if (hasMain && !remoteCtx.forceRemoteFullText) {
+		return;
+	}
+
+	const doi = item.DOI || remoteCtx.doi || '';
+	const title = item.title || remoteCtx.title || '';
+	const pageUrl = remoteCtx.pageUrl || item.url || '';
+	const publisher = remoteCtx.publisher || '';
+	const remotePdfUrl = `${remoteCtx.baseUrl}/remote-pdf?kind=fulltext&doi=${encodeURIComponent(doi)}&url=${encodeURIComponent(pageUrl)}&title=${encodeURIComponent(title)}&publisher=${encodeURIComponent(publisher)}`;
+
+	if (hasMain && remoteCtx.forceRemoteFullText) {
+		for (const att of item.attachments) {
+			if (!att || att.document) continue;
+			const isPdf = att.mimeType === 'application/pdf' || /\.pdf(?:$|[?#])/i.test(att.url || '');
+			if (isPdf && !/Supporting Information|Supplemental|Supplementary/i.test(att.title || '')) {
+				att.url = remotePdfUrl;
+				att.title = 'Full Text PDF';
+				att.mimeType = 'application/pdf';
+				att.snapshot = true;
+				return;
+			}
+		}
+	}
+
+	item.attachments.unshift({
+		url: remotePdfUrl,
+		title: 'Full Text PDF',
+		mimeType: 'application/pdf',
+		snapshot: true
+	});
 }
 
 function appendSupportingInfo(item, preparedList) {
@@ -565,7 +696,7 @@ function appendSupportingInfo(item, preparedList) {
 	}
 }
 
-async function runDelegateTranslator(doc, delegateId, preparedList) {
+async function runDelegateTranslator(doc, delegateId, preparedList, remoteCtx) {
 	const translator = Zotero.loadTranslator('web');
 	translator.setTranslator(delegateId);
 	translator.setDocument(doc);
@@ -574,6 +705,7 @@ async function runDelegateTranslator(doc, delegateId, preparedList) {
 	translator.setHandler('itemDone', function (obj, item) {
 		completedCount += 1;
 		try {
+			ensureRemoteFullTextAttachment(item, preparedList, remoteCtx);
 			appendSupportingInfo(item, preparedList);
 		}
 		catch (e) {
@@ -616,13 +748,11 @@ function getMetaValues(doc, names) {
 	return vals;
 }
 
-function saveFallbackItem(doc, url, route, preparedList) {
+function saveFallbackItem(doc, url, route, preparedList, remoteCtx) {
 	const item = new Zotero.Item((route && route.itemType) || 'journalArticle');
 	item.title = getMetaValues(doc, ['citation_title', 'dc.title', 'DC.Title', 'og:title'])[0] || (doc.title || '').trim();
 	item.url = url;
-	const doi = getMetaValues(doc, ['citation_doi', 'dc.identifier', 'DC.Identifier'])
-		.map(v => v.replace(/^doi:\s*/i, '').trim())
-		.find(v => /^10\.\d{4,9}\//.test(v));
+	const doi = extractDoiFromDoc(doc, url);
 	if (doi) item.DOI = doi;
 	const pub = getMetaValues(doc, ['citation_journal_title', 'citation_book_title', 'prism.publicationName'])[0];
 	if (pub) item.publicationTitle = pub;
@@ -647,7 +777,7 @@ function saveFallbackItem(doc, url, route, preparedList) {
 		}
 	}
 	const pdfUrl = getMetaValues(doc, ['citation_pdf_url'])[0];
-	if (pdfUrl) {
+	if (pdfUrl && !(remoteCtx && remoteCtx.forceRemoteFullText)) {
 		const absPdf = resolveAbsUrl(pdfUrl, url);
 		if (absPdf) {
 			item.attachments.push({
@@ -657,6 +787,7 @@ function saveFallbackItem(doc, url, route, preparedList) {
 			});
 		}
 	}
+	ensureRemoteFullTextAttachment(item, preparedList, remoteCtx);
 	appendSupportingInfo(item, preparedList);
 	item.complete();
 }
@@ -665,11 +796,55 @@ async function doWeb(doc, url) {
 	const route = resolveRoute(doc, url);
 	if (!route) return;
 
+	const localSrv = await queryLocalServerState();
+	const doi = extractDoiFromDoc(doc, url);
+	const pageTitle = getMetaValues(doc, ['citation_title', 'dc.title', 'DC.Title', 'og:title'])[0] || (doc.title || '').trim();
+	const paywalled = isPagePaywalledForFullText(doc, url, route);
+
+	const remoteCtx = {
+		alive: localSrv.alive,
+		baseUrl: localSrv.baseUrl,
+		remoteFallbackEnabled: localSrv.remoteFallbackEnabled,
+		remoteFetchFullText: localSrv.remoteFetchFullText,
+		forceRemoteFullText: paywalled,
+		doi,
+		title: pageTitle,
+		pageUrl: url,
+		publisher: route.publisher
+	};
+
 	let preparedList = [];
 	try {
 		const siList = await findSupportingInfoPDFs(route, doc, url);
 		Z.debug(`SI Auto-Attach (${route.publisher}): found ${siList.length} SI file(s)`);
-		preparedList = await prepareSupportingInfoAttachments(siList, url);
+		preparedList = await prepareSupportingInfoAttachments(siList, url, localSrv);
+
+		// Pre-warm remote server if page is paywalled for Full Text or if local SI was not found
+		const needFtPrewarm = paywalled && remoteCtx.remoteFetchFullText;
+		const needSiPrewarm = !preparedList.length;
+		if (remoteCtx.alive && remoteCtx.remoteFallbackEnabled && (needFtPrewarm || needSiPrewarm)) {
+			try {
+				const needFt = needFtPrewarm ? '1' : '0';
+				const needSi = needSiPrewarm ? '1' : '0';
+				const prepUrl = `${remoteCtx.baseUrl}/remote-prepare?doi=${encodeURIComponent(doi)}&url=${encodeURIComponent(url)}&title=${encodeURIComponent(pageTitle)}&publisher=${encodeURIComponent(route.publisher)}&needFullText=${needFt}&needSi=${needSi}`;
+				const prepResp = await requestText(prepUrl);
+				const prepData = prepResp ? JSON.parse(prepResp) : null;
+				if (!preparedList.length && prepData && prepData.siCount > 0) {
+					for (let i = 0; i < prepData.siCount; i++) {
+						const rSiUrl = `${remoteCtx.baseUrl}/remote-pdf?kind=si&index=${i}&doi=${encodeURIComponent(doi)}&url=${encodeURIComponent(url)}&title=${encodeURIComponent(pageTitle)}&publisher=${encodeURIComponent(route.publisher)}`;
+						preparedList.push({
+							url: rSiUrl,
+							rawUrl: rSiUrl,
+							mimeType: 'application/pdf',
+							isPdf: true
+						});
+					}
+				}
+			}
+			catch (e) {
+				Z.debug('SI Auto-Attach remote-prepare failed: ' + e);
+			}
+		}
 	}
 	catch (e) {
 		Z.debug('SI Auto-Attach error while finding SI: ' + e);
@@ -677,7 +852,7 @@ async function doWeb(doc, url) {
 
 	let completed = 0;
 	try {
-		completed = await runDelegateTranslator(doc, route.delegateId, preparedList);
+		completed = await runDelegateTranslator(doc, route.delegateId, preparedList, remoteCtx);
 	}
 	catch (e) {
 		Z.debug(`SI Auto-Attach primary delegate (${route.delegateId}) failed: ${e}`);
@@ -687,7 +862,7 @@ async function doWeb(doc, url) {
 
 	try {
 		Z.debug('SI Auto-Attach falling back to Embedded Metadata translator');
-		completed = await runDelegateTranslator(doc, TRANSLATOR_IDS.EMBEDDED_METADATA, preparedList);
+		completed = await runDelegateTranslator(doc, TRANSLATOR_IDS.EMBEDDED_METADATA, preparedList, remoteCtx);
 	}
 	catch (e) {
 		Z.debug(`SI Auto-Attach Embedded Metadata fallback failed: ${e}`);
@@ -696,5 +871,5 @@ async function doWeb(doc, url) {
 	if (completed > 0) return;
 
 	Z.debug('SI Auto-Attach using direct meta-tag fallback item');
-	saveFallbackItem(doc, url, route, preparedList);
+	saveFallbackItem(doc, url, route, preparedList, remoteCtx);
 }
