@@ -790,7 +790,7 @@ Zotero.SIAutoAttach = (function () {
 		if (needObserver && !_notifierID) {
 			_notifierID = Zotero.Notifier.registerObserver({
 				notify: async function (event, type, ids) {
-					if (event !== "add") return;
+					if (event !== "add" && event !== "modify") return;
 					if (type !== "item" && type !== "file") return;
 					for (const id of ids) {
 						const obj = Zotero.Items.get(id);
@@ -1566,36 +1566,48 @@ Zotero.SIAutoAttach = (function () {
 
 	async function getPdfMergerEngine() {
 		if (_pdfMergerEngine) return _pdfMergerEngine;
-		const { NetUtil } = ChromeUtils.importESModule("resource://gre/modules/NetUtil.sys.mjs");
-		const workerCode = await new Promise((resolve, reject) => {
-			NetUtil.asyncFetch(
-				{ uri: "resource://zotero/document-worker/worker.js", loadUsingSystemPrincipal: true },
-				(inputStream, status) => {
-					if (!Components.isSuccessCode(status)) {
-						return reject(new Error("Failed to load Zotero document-worker: " + status));
+
+		let workerCode = "";
+		if (Zotero.File?.getResourceAsync) {
+			workerCode = await Zotero.File.getResourceAsync("resource://zotero/document-worker/worker.js");
+		} else {
+			const { NetUtil } = ChromeUtils.importESModule("resource://gre/modules/NetUtil.sys.mjs");
+			workerCode = await new Promise((resolve, reject) => {
+				NetUtil.asyncFetch(
+					{ uri: "resource://zotero/document-worker/worker.js", loadUsingSystemPrincipal: true },
+					(inputStream, status) => {
+						if (!Components.isSuccessCode(status)) {
+							return reject(new Error("Failed to load Zotero document-worker: " + status));
+						}
+						try {
+							const chunks = [];
+							while (true) {
+								const avail = inputStream.available();
+								if (!avail) break;
+								chunks.push(NetUtil.readInputStreamToString(inputStream, avail, { charset: "UTF-8" }));
+							}
+							resolve(chunks.join(""));
+						} catch (e) {
+							reject(e);
+						}
 					}
-					try {
-						const avail = inputStream.available();
-						const raw = NetUtil.readInputStreamToString(inputStream, avail, { charset: "UTF-8" });
-						resolve(raw);
-					} catch (e) {
-						reject(e);
-					}
-				}
-			);
-		});
+				);
+			});
+		}
 
 		const target = "async function deletePages(buf, pageIndexes, password) {";
-		if (!workerCode.includes(target)) {
+		if (!workerCode || !workerCode.includes(target)) {
 			throw new Error("PDFAssembler anchor not found in document-worker");
 		}
 
 		const injected = `
 exports.__mergePDFBuffers = async function(buffers) {
+	buffers = buffers.map(b => new Uint8Array(b));
 	let basePdf = new PDFAssembler();
 	await basePdf.init(buffers[0], "");
 	let baseStruct = await basePdf.getPDFStructure();
-	if (baseStruct["/Root"]?.["/Outlines"]?.["/Last"]?.["/Title"] === "(Supporting Information [SI-Auto-Attach])") {
+	if (baseStruct["/Info"]?.["/SIAutoAttachMerged"] === "(true)" ||
+		baseStruct["/Root"]?.["/Outlines"]?.["/Last"]?.["/Title"] === "(Supporting Information [SI-Auto-Attach])") {
 		return { alreadyMerged: true, bytes: null };
 	}
 	let mainKids = baseStruct["/Root"]?.["/Pages"]?.["/Kids"] || [];
@@ -1612,6 +1624,8 @@ exports.__mergePDFBuffers = async function(buffers) {
 		}
 	}
 	delete baseStruct["/Root"]["/PageLabels"];
+	if (!baseStruct["/Info"]) baseStruct["/Info"] = {};
+	baseStruct["/Info"]["/SIAutoAttachMerged"] = "(true)";
 	try {
 		if (firstMainPage && firstSiPage) {
 			const existingOutlines = baseStruct["/Root"]["/Outlines"];
@@ -1653,10 +1667,37 @@ exports.__mergePDFBuffers = async function(buffers) {
 ` + target;
 
 		const holder = {};
-		const fn = new Function("self", "exports", "module", "define", "PDFJSDev", workerCode.replace(target, injected));
-		fn(undefined, holder, undefined, undefined, { test: () => false, eval: () => ({}) });
+		const fn = new Function(
+			"self",
+			"exports",
+			"module",
+			"define",
+			"PDFJSDev",
+			"DOMMatrix",
+			workerCode.replace(target, injected)
+		);
+		fn(
+			undefined,
+			holder,
+			undefined,
+			undefined,
+			{ test: (k) => k === "SKIP_BABEL", eval: () => ({}) },
+			class {}
+		);
 		_pdfMergerEngine = holder.__mergePDFBuffers;
 		return _pdfMergerEngine;
+	}
+
+	async function reloadOpenReadersForAttachment(attItemID) {
+		try {
+			for (const reader of (Zotero.Reader?._readers || [])) {
+				if (reader && reader.itemID === attItemID && typeof reader.reload === "function") {
+					await reader.reload();
+				}
+			}
+		} catch (e) {
+			Zotero.debug("SIAutoAttach reader reload error: " + e);
+		}
 	}
 
 	async function mergeItemMainAndSiPdf(parentItem, { modeOverride = null } = {}) {
@@ -1735,6 +1776,7 @@ exports.__mergePDFBuffers = async function(buffers) {
 				await IOUtils.remove(PathUtils.join(storageDir, cacheFile), { ignoreAbsent: true });
 			} catch (_) {}
 		}
+		await reloadOpenReadersForAttachment(state.mainPdfAtt.id);
 		try {
 			await Zotero.Fulltext?.indexItems?.([state.mainPdfAtt.id], { force: true });
 		} catch (_) {}
@@ -2100,6 +2142,24 @@ exports.__mergePDFBuffers = async function(buffers) {
 		return { fullTextAdded, siAdded };
 	}
 
+	async function hasPendingAttachmentDownloads(parentItem) {
+		try {
+			for (const id of parentItem.getAttachments()) {
+				if (_convertingSet.has(id)) return true;
+				const att = Zotero.Items.get(id);
+				if (!att || att.deleted || !att.isAttachment?.()) continue;
+				if (att.isSnapshotAttachment?.()) continue;
+				const linkMode = att.attachmentLinkMode;
+				if (linkMode === Zotero.Attachments.LINK_MODE_LINKED_URL) continue;
+				const fp = await att.getFilePathAsync();
+				if (!fp || !(await IOUtils.exists(fp))) return true;
+				const stat = await IOUtils.stat(fp);
+				if (!stat || stat.size < 500) return true;
+			}
+		} catch (_) {}
+		return false;
+	}
+
 	async function schedulePostSaveWork(parentItem) {
 		if (!parentItem || !parentItem.isRegularItem?.()) return;
 		const pid = parentItem.id;
@@ -2107,32 +2167,87 @@ exports.__mergePDFBuffers = async function(buffers) {
 		_postSaveInflight.add(pid);
 
 		try {
-			// Allow Zotero Connector's own attachment download & any Word-to-PDF conversion to settle first
-			await Zotero.Promise.delay(8500);
-			if (parentItem.deleted) return;
+			let triedRemote = false;
+			for (let attempt = 0; attempt < 30; attempt++) {
+				await Zotero.Promise.delay(1500);
+				if (parentItem.deleted) return;
 
-			let state = await inspectItemAttachmentState(parentItem);
-
-			const wantRemote = !!getPref("enabled") && !!getPref("remoteFallbackEnabled") && !!getPref("remoteAutoTriggerOnSave");
-			if (wantRemote && canFetchItem(parentItem)) {
-				const needFullText = !state.hasMainPdf && !!getPref("remoteFetchFullText");
-				const needSi = !state.hasSi && !!getPref("includeSi");
-				if (needFullText || needSi) {
-					await fetchViaRemoteServer(parentItem, {
-						needFullText,
-						needSi
-					});
-					state = await inspectItemAttachmentState(parentItem);
+				if (getPref("convertDocxToPdf")) {
+					for (const id of parentItem.getAttachments()) {
+						const att = Zotero.Items.get(id);
+						if (att) await convertDocxAttachment(att, false);
+					}
 				}
-			}
 
-			if (getPref("enabled") && getPref("autoMergePdf") && state.mainPdfAtt && state.siPdfAtts.length) {
-				await mergeItemMainAndSiPdf(parentItem);
+				const pendingDl = await hasPendingAttachmentDownloads(parentItem);
+				let state = await inspectItemAttachmentState(parentItem);
+
+				// As soon as both Main PDF and SI PDF are on disk, merge immediately!
+				if (getPref("enabled") && getPref("autoMergePdf") && state.mainPdfAtt && state.siPdfAtts.length && !pendingDl) {
+					const mRes = await mergeItemMainAndSiPdf(parentItem);
+					if (mRes.status === "merged" || mRes.status === "already_merged") {
+						return;
+					}
+				}
+
+				// If downloads settled after ~9s and either Full Text or SI is still missing, trigger remote fallback once
+				if (attempt >= 5 && !pendingDl && !triedRemote) {
+					const wantRemote = !!getPref("enabled") && !!getPref("remoteFallbackEnabled") && !!getPref("remoteAutoTriggerOnSave");
+					if (wantRemote && canFetchItem(parentItem)) {
+						const needFullText = !state.hasMainPdf && !!getPref("remoteFetchFullText");
+						const needSi = !state.hasSi && !!getPref("includeSi");
+						if (needFullText || needSi) {
+							triedRemote = true;
+							await fetchViaRemoteServer(parentItem, {
+								needFullText,
+								needSi
+							});
+							state = await inspectItemAttachmentState(parentItem);
+							if (getPref("enabled") && getPref("autoMergePdf") && state.mainPdfAtt && state.siPdfAtts.length) {
+								await mergeItemMainAndSiPdf(parentItem);
+							}
+							return;
+						}
+					}
+				}
+
+				// If downloads have settled after ~12s and both or neither are present, stop polling
+				if (attempt >= 7 && !pendingDl) {
+					if (state.hasMainPdf && state.hasSi) {
+						if (getPref("enabled") && getPref("autoMergePdf") && state.mainPdfAtt && state.siPdfAtts.length) {
+							await mergeItemMainAndSiPdf(parentItem);
+						}
+						return;
+					}
+					if (!getPref("remoteFallbackEnabled") || triedRemote) {
+						return;
+					}
+				}
 			}
 		} catch (e) {
 			Zotero.logError(e);
 		} finally {
 			_postSaveInflight.delete(pid);
+		}
+	}
+
+	async function healRecentUnmergedItems() {
+		if (!getPref("enabled") || !getPref("autoMergePdf")) return;
+		try {
+			const rows = await Zotero.DB.queryAsync(
+				"SELECT itemID FROM items WHERE dateAdded >= datetime('now', '-2 days') ORDER BY dateAdded DESC LIMIT 25"
+			);
+			if (!rows || !rows.length) return;
+			for (const row of rows) {
+				const item = await Zotero.Items.getAsync(row.itemID);
+				if (!item || item.deleted || !item.isRegularItem?.()) continue;
+				const state = await inspectItemAttachmentState(item);
+				if (state.mainPdfAtt && state.siPdfAtts.length) {
+					await mergeItemMainAndSiPdf(item);
+				}
+			}
+		} catch (e) {
+			Zotero.debug("SIAutoAttach healRecentUnmergedItems error: " + e);
 		}
 	}
 
@@ -2728,6 +2843,9 @@ exports.__mergePDFBuffers = async function(buffers) {
 				}
 				if (k === "autoMergePdf" || k === "remoteFallbackEnabled" || k === "remoteAutoTriggerOnSave") {
 					syncAttachmentObserver();
+					if (k === "autoMergePdf" && getPref("autoMergePdf")) {
+						void healRecentUnmergedItems();
+					}
 					return;
 				}
 				await syncTranslator(false);
@@ -2789,6 +2907,7 @@ exports.__mergePDFBuffers = async function(buffers) {
 			registerPrefObservers();
 			registerMenus();
 			registerReaderHooks();
+			Zotero.Promise.delay(2000).then(() => healRecentUnmergedItems());
 
 			Zotero.PreferencePanes.register({
 				pluginID: ctx.pluginID,
