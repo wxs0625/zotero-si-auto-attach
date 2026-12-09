@@ -2148,8 +2148,9 @@ exports.__mergePDFBuffers = async function(buffers) {
 		}
 	}
 
-	function buildRemoteAuthHeaders() {
-		const apiKey = String(getPref("remoteApiKey") || "").trim();
+	function buildRemoteAuthHeaders(keyOverride) {
+		const raw = keyOverride !== undefined ? keyOverride : getPref("remoteApiKey");
+		const apiKey = String(raw || "").trim();
 		const headers = {};
 		if (apiKey) {
 			headers["Authorization"] = /^Bearer\s+/i.test(apiKey) ? apiKey : `Bearer ${apiKey}`;
@@ -3290,6 +3291,7 @@ exports.__mergePDFBuffers = async function(buffers) {
 		async onPrefsTestRemote(win) {
 			const el = win?.document?.getElementById("siautoattach-remote-status-text");
 			const inputVal = win?.document?.getElementById("siautoattach-remoteServerUrl")?.value;
+			const keyInputVal = win?.document?.getElementById("siautoattach-remoteApiKey")?.value;
 			const rawUrl = (inputVal !== undefined ? inputVal : getPref("remoteServerUrl")) || "";
 			const endpoint = normalizeRemoteFetchEndpoint(rawUrl);
 			if (!endpoint || !/^https?:\/\//i.test(endpoint)) {
@@ -3298,6 +3300,7 @@ exports.__mergePDFBuffers = async function(buffers) {
 			}
 			if (el) el.textContent = `正在测试连接 ${endpoint} ...`;
 
+			const authHeaders = buildRemoteAuthHeaders(keyInputVal);
 			const probeUrls = [];
 			try {
 				const u = new URL(endpoint);
@@ -3312,11 +3315,51 @@ exports.__mergePDFBuffers = async function(buffers) {
 					const resp = await Zotero.HTTP.request("GET", probeUrl, {
 						timeout: 6000,
 						successCodes: false,
-						headers: buildRemoteAuthHeaders()
+						headers: authHeaders
 					});
-					if (resp.status >= 200 && resp.status < 500) {
+					if (resp.status === 401 || resp.status === 403) {
+						if (el) {
+							el.textContent = `❌ 服务可连通，但鉴权失败（${probeUrl} 返回 HTTP ${resp.status}），请填写正确的 API Key / Token。`;
+						}
+						return;
+					}
+					if (resp.status >= 200 && resp.status < 300) {
+						let data = null;
+						try { data = JSON.parse(String(resp.responseText || "")); } catch (_) {}
+						if (data && data.authRequired === true && data.authenticated === false) {
+							if (el) {
+								el.textContent = `⚠️ 服务已连通，但服务端已开启密钥校验且当前未通过鉴权（authRequired=true, authenticated=false），请填写正确的 API Key。`;
+							}
+							return;
+						}
+						if (data && data.authRequired === true && data.authenticated === true) {
+							if (el) {
+								el.textContent = `✅ 远程服务连接成功且密钥校验通过（${probeUrl} 返回 HTTP ${resp.status}），下载接口：${endpoint}`;
+							}
+							return;
+						}
+						try {
+							const authCheck = await Zotero.HTTP.request("POST", endpoint, {
+								body: JSON.stringify({ doi: "", url: "", needFullText: false, needSi: false }),
+								timeout: 5000,
+								successCodes: false,
+								headers: { "Content-Type": "application/json", ...authHeaders }
+							});
+							if (authCheck.status === 401 || authCheck.status === 403) {
+								if (el) {
+									el.textContent = `⚠️ 健康接口可达，但下载接口 ${endpoint} 鉴权失败（HTTP ${authCheck.status}），请填写正确的 API Key。`;
+								}
+								return;
+							}
+						} catch (_) {}
 						if (el) {
 							el.textContent = `✅ 远程服务连接成功（${probeUrl} 返回 HTTP ${resp.status}），下载接口：${endpoint}`;
+						}
+						return;
+					}
+					if (resp.status >= 300 && resp.status < 500) {
+						if (el) {
+							el.textContent = `⚠️ 接口地址可访问，但 ${probeUrl} 返回 HTTP ${resp.status}，请确认地址与密钥是否正确。`;
 						}
 						return;
 					}
