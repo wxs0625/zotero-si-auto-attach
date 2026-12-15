@@ -173,8 +173,10 @@ function getSiFileExt(href, containerText) {
 		|| /[?&]file=[^&]+\.doc(?:&|$)/i.test(href)) {
 		return 'doc';
 	}
-	if (containerText && /\bpdf\s+file\b/i.test(containerText)) {
-		return 'pdf';
+	if (containerText) {
+		if (/\bpdf\s+file\b|\.pdf\b/i.test(containerText)) return 'pdf';
+		if (/\bdocx\s+file\b|\.docx\b/i.test(containerText)) return 'docx';
+		if (/\bdoc\s+file\b|\.doc\b|\bword\s+document\b|\bmicrosoft\s+word\b/i.test(containerText)) return 'doc';
 	}
 	return null;
 }
@@ -199,7 +201,6 @@ function pickPdfOrDocFallback(candidates) {
 	if (!candidates || !candidates.length) return [];
 	const pdfs = candidates.filter(c => c.ext === 'pdf');
 	if (pdfs.length) return pdfs;
-	if (!SIA_CONFIG.convertDocxToPdf) return [];
 	return candidates.filter(c => c.ext === 'docx' || c.ext === 'doc');
 }
 
@@ -600,7 +601,7 @@ async function prepareSupportingInfoAttachments(siList, pageUrl, localSrv) {
 			prepared.push({
 				url: si.url,
 				rawUrl: si.url,
-				mimeType: undefined,
+				mimeType: si.ext === 'docx' ? 'application/vnd.openxmlformats-officedocument.wordprocessingml.document' : 'application/msword',
 				isPdf: false
 			});
 		}
@@ -684,10 +685,13 @@ function appendSupportingInfo(item, preparedList) {
 		existingUrls.add(rawKey);
 		existingUrls.add(targetKey);
 		count += 1;
+		const isConvertedPdf = si.isPdf || si.mimeType === 'application/pdf';
 		const att = {
 			url: si.url,
-			title: count === 1 ? 'Supporting Information PDF' : `Supporting Information PDF (${count})`,
-			snapshot: true
+			title: isConvertedPdf
+				? (count === 1 ? 'Supporting Information PDF' : `Supporting Information PDF (${count})`)
+				: (count === 1 ? 'Supporting Information' : `Supporting Information (${count})`),
+			snapshot: !!isConvertedPdf
 		};
 		if (si.mimeType) {
 			att.mimeType = si.mimeType;

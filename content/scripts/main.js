@@ -231,18 +231,24 @@ Zotero.SIAutoAttach = (function () {
 				if (referer) {
 					const preProc = await Subprocess.call({
 						command: curlExe,
-						arguments: ["-sL", "--connect-timeout", "10", "--max-time", "20", "-c", cookieFile, "-b", cookieFile, "-A", ua, referer, "-o", "NUL"]
+						arguments: ["-sL", "--connect-timeout", "8", "--max-time", "12", "-c", cookieFile, "-b", cookieFile, "-A", ua, referer, "-o", "NUL"],
+						stdin: "ignore",
+						stdout: "ignore",
+						stderr: "ignore"
 					});
-					await waitSubprocessWithTimeout(preProc, 22000);
+					await waitSubprocessWithTimeout(preProc, 14000);
 				}
-				const args = ["-sL", "--connect-timeout", "10", "--max-time", "45", "-c", cookieFile, "-b", cookieFile, "-A", ua];
+				const args = ["-sL", "--connect-timeout", "8", "--max-time", "25", "-c", cookieFile, "-b", cookieFile, "-A", ua];
 				if (referer) args.push("-e", referer);
 				args.push(targetUrl, "-o", outFile);
 				const dlProc = await Subprocess.call({
 					command: curlExe,
-					arguments: args
+					arguments: args,
+					stdin: "ignore",
+					stdout: "ignore",
+					stderr: "ignore"
 				});
-				await waitSubprocessWithTimeout(dlProc, 50000);
+				await waitSubprocessWithTimeout(dlProc, 28000);
 			} catch (e) {
 				Zotero.debug("SIAutoAttach curl download failed: " + e);
 			} finally {
@@ -312,7 +318,10 @@ Zotero.SIAutoAttach = (function () {
 					getPsScriptPath(),
 					srcPath,
 					dstPath
-				]
+				],
+				stdin: "ignore",
+				stdout: "ignore",
+				stderr: "ignore"
 			});
 			await waitSubprocessWithTimeout(proc, 45000);
 			if (!(await IOUtils.exists(dstPath))) {
@@ -654,7 +663,14 @@ Zotero.SIAutoAttach = (function () {
 						return;
 					}
 				}
-				await ensureDownloaded(targetUrl, referer, extHint);
+				const dlOk = await Promise.race([
+					ensureDownloaded(targetUrl, referer, extHint).then(() => true).catch(() => false),
+					Zotero.Promise.delay(3500).then(() => false)
+				]);
+				if (!dlOk) {
+					sendTextResponse(request, response, 200, "OK", "application/json", JSON.stringify({ ready: false }));
+					return;
+				}
 				const convPromise = ensureConverted(targetUrl, referer, extHint);
 				await Promise.race([
 					convPromise.catch(() => null),
@@ -772,14 +788,9 @@ Zotero.SIAutoAttach = (function () {
 
 	async function syncConverterServer() {
 		const enabled = !!getPref("enabled");
-		const includeSi = !!getPref("includeSi");
-		const convertDocx = !!getPref("convertDocxToPdf");
-		const redIcon = !!getPref("redIconPreview");
-		const remoteEnabled = !!getPref("remoteFallbackEnabled");
 		const port = parseInt(getPref("converterPort"), 10) || 23120;
 
-		const needServer = enabled && ((includeSi && convertDocx && redIcon) || remoteEnabled);
-		if (!needServer) {
+		if (!enabled) {
 			await stopConverterServer();
 			return;
 		}
@@ -1018,25 +1029,56 @@ Zotero.SIAutoAttach = (function () {
 	}
 
 	async function convertDocxAttachment(att, allowAnyTitle) {
-		if (!att || att.deleted || !att.isAttachment || !att.isAttachment()) return false;
+		if (!att || att.deleted || !att.isAttachment?.()) return { ok: false, reason: "not_attachment" };
 		const attId = att.id;
-		if (!attId || _convertingSet.has(attId) || _convertedSet.has(attId)) return false;
+		if (!attId || _convertingSet.has(attId) || _convertedSet.has(attId)) {
+			return { ok: false, reason: "already_converted" };
+		}
 
 		_convertingSet.add(attId);
 		try {
-			const attTitle = String(att.getField("title") || "").trim();
-			if (!allowAnyTitle && !/Supporting Information/i.test(attTitle)) return false;
-			const filePath = await att.getFilePathAsync();
-			if (!filePath || !/\.(docx?)$/i.test(filePath)) return false;
-			if (!(await IOUtils.exists(filePath))) return false;
+			const attTitle = String(att.getField?.("title") || "").trim();
+			if (!isWordAttachment(att)) return { ok: false, reason: "not_word" };
+
+			if (!allowAnyTitle) {
+				const isLikelySi = /Supporting Information|Supplemental|Supplementary|\bSI\b|[_\-\s](?:sup|suppl|misc|appendix)/i.test(attTitle + " " + (att.attachmentFilename || ""));
+				const parent = att.parentItemID ? Zotero.Items.get(att.parentItemID) : null;
+				const attCount = parent?.numAttachments?.() || 1;
+				if (!isLikelySi && attCount > 2) {
+					return { ok: false, reason: "title_mismatch" };
+				}
+			}
+
+			let filePath = await att.getFilePathAsync?.();
+			if (!filePath || !(await IOUtils.exists(filePath))) {
+				filePath = att.getFilePath?.();
+			}
+			if (!filePath || !(await IOUtils.exists(filePath))) {
+				return { ok: false, reason: "file_not_found" };
+			}
 
 			const jobDir = PathUtils.join(getCacheDir(), `job_${attId}_${Date.now()}`);
 			await IOUtils.makeDirectory(jobDir, { ignoreExisting: true });
-			const cleanTitle = /Supporting Information/i.test(attTitle) ? attTitle : "Supporting Information PDF";
+
+			let srcInputPath = filePath;
+			if (!/\.(docx?)$/i.test(filePath)) {
+				let ext = String(att.attachmentContentType || "").toLowerCase().includes("msword") ? "doc" : "docx";
+				try {
+					const head = await IOUtils.read(filePath, { maxBytes: 8 });
+					const detected = detectBinarySiKind(head, ext);
+					if (detected === "doc" || detected === "docx") ext = detected;
+				} catch (_) {}
+				srcInputPath = PathUtils.join(jobDir, `source.${ext}`);
+				await IOUtils.copy(filePath, srcInputPath);
+			}
+
+			const cleanTitle = isSiTitleOrName(attTitle, att.attachmentFilename)
+				? (attTitle.replace(/\.(docx?)$/i, "") + " PDF").replace(/\s+PDF\s+PDF$/i, " PDF")
+				: "Supporting Information PDF";
 			const safePdfName = cleanTitle.replace(/[\\/:*?"<>|]/g, "_") + ".pdf";
 			const outPdf = PathUtils.join(jobDir, safePdfName);
 
-			await runPsDocxToPdf(filePath, outPdf);
+			await runPsDocxToPdf(srcInputPath, outPdf);
 
 			if (await IOUtils.exists(outPdf)) {
 				_convertedSet.add(attId);
@@ -1050,26 +1092,28 @@ Zotero.SIAutoAttach = (function () {
 				});
 				await att.eraseTx();
 				try { await IOUtils.remove(jobDir, { recursive: true, ignoreAbsent: true }); } catch (e) {}
-				return true;
+				return { ok: true };
 			}
 			try { await IOUtils.remove(jobDir, { recursive: true, ignoreAbsent: true }); } catch (e) {}
 		} catch (e) {
 			Zotero.logError(e);
+			return { ok: false, error: String(e) };
 		} finally {
 			_convertingSet.delete(attId);
 		}
-		return false;
+		return { ok: false, reason: "conversion_failed" };
 	}
 
 	async function scanParentForDocxSi(parentItem, allowAnyTitle) {
-		if (!parentItem || !parentItem.isRegularItem || !parentItem.isRegularItem()) return false;
+		if (!parentItem || !parentItem.isRegularItem?.()) return false;
 		const attempts = allowAnyTitle ? 1 : 20;
 		for (let attempt = 0; attempt < attempts; attempt++) {
 			const attIDs = parentItem.getAttachments();
 			for (const id of attIDs) {
 				const att = Zotero.Items.get(id);
-				if (att && await convertDocxAttachment(att, allowAnyTitle)) {
-					return true;
+				if (att && isWordAttachment(att)) {
+					const res = await convertDocxAttachment(att, allowAnyTitle);
+					if (res && res.ok) return true;
 				}
 			}
 			if (attempt + 1 < attempts) {
@@ -1141,16 +1185,31 @@ Zotero.SIAutoAttach = (function () {
 		return /^https?:\/\//i.test(url) || Boolean(doi);
 	}
 
+	function isWordAttachment(att) {
+		if (!att || att.deleted || !att.isAttachment?.()) return false;
+		const ct = String(att.attachmentContentType || "").toLowerCase();
+		if (ct.includes("word") || ct.includes("officedocument.wordprocessingml") || ct.includes("msword")) {
+			return true;
+		}
+		const fn = String(att.attachmentFilename || "");
+		if (/\.(docx?)$/i.test(fn)) return true;
+		const p = String(att.attachmentPath || "");
+		if (/\.(docx?)$/i.test(p)) return true;
+		const title = String(att.getField?.("title") || "");
+		if (/\.(docx?)$/i.test(title)) return true;
+		const fp = String(att.getFilePath?.() || "");
+		if (/\.(docx?)$/i.test(fp)) return true;
+		return false;
+	}
+
 	function hasWordAttachment(items) {
-		for (const item of items) {
-			if (item.isAttachment && item.isAttachment()) {
-				const p = item.getFilePath() || "";
-				if (/\.(docx?)$/i.test(p)) return true;
-			} else if (item.isRegularItem && item.isRegularItem()) {
-				for (const id of item.getAttachments()) {
+		for (const item of (items || [])) {
+			if (isWordAttachment(item)) return true;
+			if (item.isRegularItem?.()) {
+				const atts = item.getAttachments?.() || [];
+				for (const id of atts) {
 					const att = Zotero.Items.get(id);
-					const p = att?.getFilePath() || "";
-					if (/\.(docx?)$/i.test(p)) return true;
+					if (isWordAttachment(att)) return true;
 				}
 			}
 		}
@@ -1187,7 +1246,7 @@ Zotero.SIAutoAttach = (function () {
 				return true;
 			}
 		}
-		if (/<title>\s*(?:just a moment|attention required|one more step|access denied|robot or human|cookie absent)/i.test(head.slice(0, 4000))) {
+		if (/<title>\s*(?:just a moment|attention required|one more step|access denied|robot or human|cookie absent|error\s*-\s*cookies\s*turned\s*off)/i.test(head.slice(0, 4000))) {
 			return true;
 		}
 		if (/window\._cf_chl_opt|\/cdn-cgi\/challenge-platform\/|action\/cookieAbsent/i.test(head)) {
@@ -1487,7 +1546,6 @@ Zotero.SIAutoAttach = (function () {
 			else if (/\.docx(?:[?#&]|$)|\/article-supplement\/\d+\/docx\/|[?&]file=[^&]+\.docx(?:&|$)/i.test(abs)) ext = "docx";
 			else if (/\.doc(?:[?#&]|$)|\/article-supplement\/\d+\/doc\/|[?&]file=[^&]+\.doc(?:&|$)/i.test(abs)) ext = "doc";
 			if (!ext) return;
-			if ((ext === "docx" || ext === "doc") && !allowWord) return;
 			if (seen.has(abs)) return;
 			seen.add(abs);
 			found.push({ url: abs, ext, label: label || "" });
@@ -1659,7 +1717,7 @@ Zotero.SIAutoAttach = (function () {
 				timeout: maxTotalMs,
 				successCodes: false,
 				headers: {
-					"Accept": "application/pdf,application/octet-stream,*/*;q=0.8",
+					"Accept": "application/pdf,application/vnd.openxmlformats-officedocument.wordprocessingml.document,application/msword,application/octet-stream,*/*;q=0.8",
 					"Referer": referrerUrl || url
 				},
 				cancellerReceiver: (fn) => {
@@ -1715,10 +1773,22 @@ Zotero.SIAutoAttach = (function () {
 			}
 			if (batchCtx?.cancelled) return false;
 
-			const u8 = dl.bytes;
-			const kind = (dl.status >= 200 && dl.status < 400 && u8 && u8.byteLength >= 500)
+			let u8 = dl.bytes;
+			let kind = (dl.status >= 200 && dl.status < 400 && u8 && u8.byteLength >= 500)
 				? detectBinarySiKind(u8, target.ext)
 				: null;
+
+			// If direct binary download failed on a Word file (e.g. publisher blocked without cookies), fall back to curl downloadWordFile
+			if ((!kind || (kind !== "docx" && kind !== "doc")) && (target.ext === "docx" || target.ext === "doc")) {
+				const tempWord = PathUtils.join(jobDir, `temp_dl.${target.ext}`);
+				try {
+					const dlPath = await downloadWordFile(target.url, referrerUrl, tempWord);
+					if (dlPath && (await IOUtils.exists(dlPath))) {
+						u8 = await IOUtils.read(dlPath);
+						kind = detectBinarySiKind(u8, target.ext);
+					}
+				} catch (_) {}
+			}
 
 			if (u8 && kind === "pdf") {
 				const pdfFile = PathUtils.join(jobDir, "Supporting Information PDF.pdf");
@@ -1797,7 +1867,7 @@ Zotero.SIAutoAttach = (function () {
 			try { stat = await IOUtils.stat(fp); } catch (_) {}
 			if (!stat || stat.size < 500) continue;
 
-			if (/\.(docx?)$/i.test(fp)) {
+			if (isWordAttachment(att)) {
 				state.wordSiAtts.push(att);
 				state.hasSi = true;
 				continue;
@@ -1846,14 +1916,13 @@ Zotero.SIAutoAttach = (function () {
 		for (const id of item.getAttachments()) {
 			const att = Zotero.Items.get(id);
 			if (!att || att.deleted || !att.isAttachment?.()) continue;
-			const title = String(att.getField("title") || "").trim();
-			const fp = att.getFilePath() || "";
-			if (!fp) continue;
+			const title = String(att.getField?.("title") || "").trim();
 			if (/^Full Text \+ SI PDF$/i.test(title)) continue;
-			if (/\.(docx?)$/i.test(fp)) {
+			if (isWordAttachment(att)) {
 				hasSi = true;
 				continue;
 			}
+			const fp = att.getFilePath?.() || "";
 			if (att.isPDFAttachment?.() || /\.pdf$/i.test(fp)) {
 				if (isSiTitleOrName(title, fp)) hasSi = true;
 				else hasMain = true;
@@ -2004,9 +2073,7 @@ exports.__mergePDFBuffers = async function(buffers) {
 		// First convert any unconverted Word SI attachments to PDF so they can be merged
 		for (const id of parentItem.getAttachments()) {
 			const att = Zotero.Items.get(id);
-			if (!att || att.deleted || !att.isAttachment?.()) continue;
-			const fp = await att.getFilePathAsync();
-			if (fp && /\.(docx?)$/i.test(fp)) {
+			if (att && isWordAttachment(att)) {
 				await convertDocxAttachment(att, true);
 			}
 		}
@@ -2818,19 +2885,32 @@ exports.__mergePDFBuffers = async function(buffers) {
 		pw.show();
 
 		let count = 0;
-		for (const item of items) {
-			if (item.isAttachment && item.isAttachment()) {
-				if (await convertDocxAttachment(item, true)) count++;
-			} else if (item.isRegularItem && item.isRegularItem()) {
+		let errors = [];
+		for (const item of (items || [])) {
+			if (isWordAttachment(item)) {
+				const res = await convertDocxAttachment(item, true);
+				if (res && res.ok) count++;
+				else if (res && res.error) errors.push(res.error);
+			} else if (item.isRegularItem?.()) {
 				for (const id of item.getAttachments()) {
 					const att = Zotero.Items.get(id);
-					if (att && await convertDocxAttachment(att, true)) count++;
+					if (att && isWordAttachment(att)) {
+						const res = await convertDocxAttachment(att, true);
+						if (res && res.ok) count++;
+						else if (res && res.error) errors.push(res.error);
+					}
 				}
 			}
 		}
 		prog.setProgress(100);
-		prog.setText(count > 0 ? `已成功转换 ${count} 个 Word 附件为 PDF` : "未发现可转换的 .docx/.doc 附件");
-		pw.startCloseTimer(3500);
+		if (count > 0) {
+			prog.setText(`已成功转换 ${count} 个 Word 附件为 PDF`);
+		} else if (errors.length > 0) {
+			prog.setText(`转换失败：${errors[0]}`);
+		} else {
+			prog.setText("未发现可转换的 .docx/.doc 附件");
+		}
+		pw.startCloseTimer(4500);
 	}
 
 	function registerMenus() {
@@ -3210,7 +3290,18 @@ exports.__mergePDFBuffers = async function(buffers) {
 		const el = win?.document?.getElementById("siautoattach-status-text");
 		if (!el) return;
 		const port = parseInt(getPref("converterPort"), 10) || 23120;
-		const alive = !!(_httpServer && _activeConverterPort === port);
+		let alive = !!(_httpServer && _activeConverterPort === port);
+		if (!alive) {
+			try {
+				const check = await Zotero.HTTP.request("GET", `http://127.0.0.1:${port}/ping`, {
+					timeout: 1000,
+					successCodes: false
+				});
+				if (check && check.status === 200) {
+					alive = true;
+				}
+			} catch (_) {}
+		}
 		const transExists = await IOUtils.exists(getTranslatorPath());
 		const totalTranslators = await countTranslatorFiles();
 		el.textContent =
@@ -3231,9 +3322,9 @@ exports.__mergePDFBuffers = async function(buffers) {
 			registerPublisherPlainUAHosts();
 			await extractBundledResources();
 			syncSnapshotPref();
+			await syncConverterServer();
 			await syncTranslator(false);
 			syncAttachmentObserver();
-			await syncConverterServer();
 			registerPrefObservers();
 			registerMenus();
 			registerReaderHooks();
