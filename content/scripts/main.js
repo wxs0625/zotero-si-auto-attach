@@ -1991,13 +1991,21 @@ exports.__mergePDFBuffers = async function(buffers) {
 		}
 	}
 	delete baseStruct["/Root"]["/PageLabels"];
-	if (!baseStruct["/Info"]) baseStruct["/Info"] = {};
+	if (!baseStruct["/Info"]) baseStruct["/Info"] = { num: 0, gen: 0 };
+	if (typeof baseStruct["/Info"].num !== "number") baseStruct["/Info"].num = 0;
+	if (typeof baseStruct["/Info"].gen !== "number") baseStruct["/Info"].gen = 0;
 	baseStruct["/Info"]["/SIAutoAttachMerged"] = "(true)";
 	try {
 		if (firstMainPage && firstSiPage) {
 			const existingOutlines = baseStruct["/Root"]["/Outlines"];
-			if (existingOutlines && existingOutlines["/Last"]) {
+			if (existingOutlines && existingOutlines["/Last"] && typeof existingOutlines["/Last"] === "object") {
+				if (typeof existingOutlines.num !== "number") existingOutlines.num = 0;
+				if (typeof existingOutlines.gen !== "number") existingOutlines.gen = 0;
+				if (typeof existingOutlines["/Last"].num !== "number") existingOutlines["/Last"].num = 0;
+				if (typeof existingOutlines["/Last"].gen !== "number") existingOutlines["/Last"].gen = 0;
 				const siOutline = {
+					num: 0,
+					gen: 0,
 					"/Title": "(Supporting Information [SI-Auto-Attach])",
 					"/Parent": existingOutlines,
 					"/Prev": existingOutlines["/Last"],
@@ -2009,13 +2017,17 @@ exports.__mergePDFBuffers = async function(buffers) {
 					existingOutlines["/Count"] += 1;
 				}
 			} else {
-				const outlines = { "/Type": "/Outlines", "/Count": 2 };
+				const outlines = { num: 0, gen: 0, "/Type": "/Outlines", "/Count": 2 };
 				const mainOutline = {
+					num: 0,
+					gen: 0,
 					"/Title": "(Full Text)",
 					"/Parent": outlines,
 					"/Dest": [firstMainPage, "/XYZ", null, null, null]
 				};
 				const siOutline = {
+					num: 0,
+					gen: 0,
 					"/Title": "(Supporting Information [SI-Auto-Attach])",
 					"/Parent": outlines,
 					"/Prev": mainOutline,
@@ -2179,6 +2191,7 @@ exports.__mergePDFBuffers = async function(buffers) {
 		let merged = 0;
 		let skipped = 0;
 		let missing = 0;
+		let failed = 0;
 
 		for (let i = 0; i < items.length; i++) {
 			const item = items[i];
@@ -2191,13 +2204,13 @@ exports.__mergePDFBuffers = async function(buffers) {
 				else missing++;
 			} catch (e) {
 				Zotero.logError(e);
-				missing++;
+				failed++;
 			}
 			await Zotero.Promise.delay(20);
 		}
 
 		prog.setProgress(100);
-		prog.setText(`完成：已拼接 ${merged} · 已是合并版跳过 ${skipped} · 缺少正文或SI ${missing}`);
+		prog.setText(`完成：已拼接 ${merged} · 已是合并版跳过 ${skipped} · 缺少正文或SI ${missing}${failed ? " · 失败 " + failed : ""}`);
 		pw.startCloseTimer(4500);
 	}
 
@@ -2621,7 +2634,9 @@ exports.__mergePDFBuffers = async function(buffers) {
 		if (!getPref("enabled") || !getPref("autoMergePdf")) return;
 		try {
 			const rows = await Zotero.DB.queryAsync(
-				"SELECT itemID FROM items WHERE dateAdded >= datetime('now', '-2 days') ORDER BY dateAdded DESC LIMIT 25"
+				"SELECT i.itemID FROM items i JOIN itemTypes it ON i.itemTypeID = it.itemTypeID " +
+				"WHERE it.typeName NOT IN ('attachment', 'note', 'annotation') " +
+				"AND i.dateAdded >= datetime('now', '-3 days') ORDER BY i.dateAdded DESC LIMIT 30"
 			);
 			if (!rows || !rows.length) return;
 			for (const row of rows) {
